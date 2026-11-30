@@ -347,7 +347,11 @@ def build_email_message(payload, sender, recipient_email, helo):
     msg["To"] = recipient_email
     msg["Subject"] = f"[babel-wake] message approved for {recipient}: {message_id}"
     msg["Date"] = formatdate(localtime=True)
-    msg["Message-ID"] = f"<babel-wake.{event_id}@{helo}>"
+    # Distinct from the interim doorbell's Message-ID namespace
+    # (<babel-wake.{event}@...>): during the migration both channels
+    # deliver for the same event, and identical Message-IDs would be
+    # deduplicated by the receiving mail system into a single copy.
+    msg["Message-ID"] = f"<babel-wake-email.{event_id}@{helo}>"
     msg["X-Babel-Wake-Event"] = event_id
     msg.set_content("\n".join(lines) + "\n")
     return msg

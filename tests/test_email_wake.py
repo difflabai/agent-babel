@@ -321,6 +321,9 @@ class EmailTransportTests(unittest.TestCase):
         self.assertEqual(msg["Subject"],
                          "[babel-wake] message approved for ada: smtp-fixture-01")
         self.assertEqual(msg["To"], NOTIFY)
+        # Native channel has its own Message-ID namespace so it is not
+        # deduplicated against the interim doorbell's copy of the event.
+        self.assertTrue(msg["Message-ID"].startswith("<babel-wake-email.evt_fixture01@"))
         content = msg.get_content()
         for field in ("event_id: evt_fixture01", "message_id: smtp-fixture-01",
                       "recipient: ada", "root_id: smtp-fixture-01", "hops: 1"):
