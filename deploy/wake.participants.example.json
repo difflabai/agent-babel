@@ -1,6 +1,6 @@
 {
-  "enabled": false,
   "callback_hosts": {},
+  "enabled": false,
   "grok": {
     "enabled": false
   },
@@ -8,5 +8,8 @@
     "owner_b.grokbot.routine_01": {
       "enabled": false
     }
+  },
+  "notify_email": {
+    "owner_a.muse.example_01": "owner-a@example.com"
   }
 }
