@@ -59,6 +59,39 @@ class AccountWakeTests(DispatcherTests, unittest.TestCase):
     def delivery(self):
         return wake.Delivery(self.box, self.native)
 
+    def test_rejected_polls_back_off_until_timeout_or_credential_rotation(self):
+        receiver = object.__new__(wake.Receiver)
+        receiver.root, receiver.helper, receiver.client = self.config, self.helper, 'codex'
+        receiver.native = self.native
+        receiver.native_factory = Mock(return_value=self.native)
+        receiver.rejected_inboxes = {}
+        self.helper.call.side_effect = wake.HTTPError('https://example.test', 401, '', {}, None)
+        with patch.object(wake.time, 'monotonic', return_value=1000):
+            with self.assertRaises(wake.InboxAuthorizationRejected):
+                receiver.deliver(SID)
+            with self.assertRaises(wake.InboxAuthorizationRejected):
+                receiver.deliver(SID)
+            self.assertEqual(self.helper.call.call_count, 1)
+        self.helper.call.side_effect = wake.HTTPError('https://example.test', 403, '', {}, None)
+        with patch.object(wake.time, 'monotonic', return_value=1000 + wake.AUTH_RETRY_SECONDS):
+            with self.assertRaises(wake.InboxAuthorizationRejected):
+                receiver.deliver(SID)
+            self.assertEqual(self.helper.call.call_count, 2)
+            # Commit a different synthetic credential for this same mailbox.
+            token = self.box.path / 'token'
+            token.write_text('b' * 64)
+            import hashlib
+            manifest = self.box.path / 'trusted-enrollment.json'
+            data = wake.read_json(manifest)
+            data['sha256'] = hashlib.sha256(token.read_bytes()).hexdigest()
+            wake.write_json(manifest, data)
+            self.rows = []
+            self.box = wake.Mailbox(self.config, self.helper, SID)
+            self.helper.call.side_effect = self.remote
+            self.assertEqual(receiver.deliver(SID), 0)
+            self.assertNotIn(SID, receiver.rejected_inboxes)
+        self.native.queue.assert_not_called()
+
     def test_unenrolled_loaded_thread_never_creates_identity_or_registration(self):
         before = set(self.helper.root.iterdir())
         with self.assertRaises(wake.Deferred):
@@ -231,6 +264,7 @@ class ReceiverSchedulingTests(unittest.TestCase):
         receiver.native.loaded.return_value = [SID]
         receiver.pool = Mock()
         receiver.workers = 2
+        receiver.rejected_inboxes = {}
         receiver.futures, receiver.due, receiver.statuses = {}, {}, {}
         pending = Future()
         receiver.pool.submit.side_effect = [pending, Future()]

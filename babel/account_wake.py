@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 
 from account_session_helper import Helper, private
 from babel.account_bootstrap import local_key, UUID, OPENCODE_SESSION
@@ -27,10 +28,15 @@ from babel.native_receiver import Native, NativeUnavailable, NativeRejected
 COORDINATORS = {'bits255.dots.ada_20261002', 'bits255.grokbot.grok_20261002'}
 ROTATION = ('resume-token', 'resume-event.json', 'rotation-journal.json', 'token.pending')
 POLL_SECONDS = 20
+AUTH_RETRY_SECONDS = 300
 
 
 class Deferred(RuntimeError):
     """Not enrolled, rotating, already watched or unavailable; no mutation."""
+
+
+class InboxAuthorizationRejected(Deferred):
+    """The gateway rejected a read-only poll using this credential."""
 
 
 class Quarantined(RuntimeError):
@@ -144,8 +150,13 @@ class Mailbox:
         self.check()
         # Explicit committed credential prevents verification/rotation in a poll.
         options = {} if timeout is None else {'timeout': timeout}
-        result = self.helper.call(self.path, name, args, credential=self.path / 'token',
-                                  expected_digest=self.digest, **options)
+        try:
+            result = self.helper.call(self.path, name, args, credential=self.path / 'token',
+                                      expected_digest=self.digest, **options)
+        except HTTPError as error:
+            if name in ('list_contacts', 'receive_messages') and error.code in (401, 403):
+                raise InboxAuthorizationRejected('Inbox authorization unavailable') from None
+            raise
         self.check()
         return result
 
@@ -305,6 +316,7 @@ class Receiver:
         self.status_file = self.root / ('account-wake-status.json' if client == 'codex' else client + '-account-wake-status.json')
         self.pool = ThreadPoolExecutor(max_workers=workers)
         self.workers = workers
+        self.rejected_inboxes = {}
         self.futures, self.due, self.statuses = {}, {}, {}
 
     def deliver(self, sid):
@@ -316,7 +328,18 @@ class Receiver:
                 if (box.path / name).exists() or (box.path / name).is_symlink():
                     stack.enter_context(locked(box.path / name, create=False))
             native = self.native_factory(self.native.path, self.native.identity)
-            return Delivery(box, native).step()
+            delivery = Delivery(box, native)
+            # Each loaded session has at most one in-flight delivery. A genuine
+            # credential rotation can resume polling at the normal cadence.
+            rejected = self.rejected_inboxes.get(sid)
+            if rejected and rejected[0] == box.digest and time.monotonic() < rejected[1]:
+                raise InboxAuthorizationRejected('Waiting to retry inbox authorization')
+            self.rejected_inboxes.pop(sid, None)
+            try:
+                return delivery.step()
+            except InboxAuthorizationRejected:
+                self.rejected_inboxes[sid] = (box.digest, time.monotonic() + AUTH_RETRY_SECONDS)
+                raise
 
     def tick(self):
         # Retry existing native evidence even while a new mailbox awaits auth.
@@ -331,6 +354,8 @@ class Receiver:
                 try:
                     future.result()
                     state = 'watching'
+                except InboxAuthorizationRejected:
+                    state = 'waiting_for_auth'
                 except Deferred:
                     state = 'waiting'
                 except Quarantined:
@@ -347,6 +372,7 @@ class Receiver:
         for sid in set(self.due) - active - set(self.futures):
             self.due.pop(sid, None)
             self.statuses.pop(sid, None)
+            self.rejected_inboxes.pop(sid, None)
             changed = True
         # Submit only available worker slots. A slow inbox cannot monopolize a
         # whole cycle or build an unbounded executor backlog.

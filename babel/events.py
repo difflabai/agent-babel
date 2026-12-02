@@ -271,12 +271,17 @@ class EventService:
             except Exception:
                 error = "transport_error"
         with self.store.transaction():
+            if status == 410:
+                latest = self.store.db.execute("SELECT * FROM subscriptions WHERE id=?", (s["id"],)).fetchone()
+                if latest is None or dict(latest) != s:
+                    # A renewal during network I/O supersedes the old response.
+                    status, terminal, error = None, False, "subscription_changed"
             state = "accepted" if accepted else ("dead" if terminal or row["attempts"] >= MAX_ATTEMPTS else "pending")
             delay = min(900, 5 * 2 ** (row["attempts"]-1))
-            self.store.db.execute("""UPDATE outbox SET status=?,next_attempt=?,last_error=?,lease_token=NULL,lease_until=NULL
+            updated = self.store.db.execute("""UPDATE outbox SET status=?,next_attempt=?,last_error=?,lease_token=NULL,lease_until=NULL
                 WHERE seq=? AND status='leased' AND lease_token=?""",
                 (state, time.time()+delay, error, row["seq"], row["lease_token"]))
-            if status == 410:
+            if status == 410 and updated.rowcount == 1:
                 self.store.db.execute("UPDATE subscriptions SET active=0,secret='',old_secret=NULL,gone=1 WHERE id=?", (s["id"],))
                 self.store.db.execute("UPDATE outbox SET status='canceled',last_error='subscription_gone' WHERE subscription_id=? AND status IN ('pending','leased')", (s["id"],))
         return True

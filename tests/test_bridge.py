@@ -113,6 +113,23 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(BridgeError): self.store.approve(row["id"])
         with self.assertRaises(BridgeError): self.store.acknowledge(row["id"], "grokbot")
 
+    def test_large_visibility_keeps_exact_route_triples_and_legacy_nulls(self):
+        legacy, named, hidden = (self.stage() for _ in range(3))
+        for row in (legacy, named, hidden):
+            self.store.approve(row['id'])
+        with self.store.transaction():
+            self.store.db.executemany('UPDATE messages SET conversation_id=? WHERE id=?',
+                                      [('named-route', named['id']), ('other-route', hidden['id'])])
+        routes = [('route-%04d' % i, 'ada', 'grokbot') for i in range(2048)]
+        routes.extend([('named-route', 'ada', 'grokbot'), ('other-route', 'grokbot', 'ada')])
+        for read in (self.store.inbox, self.store.history):
+            with self.subTest(reader=read.__name__):
+                self.assertEqual([r['id'] for r in read('grokbot', visibility=routes)], [named['id']])
+                with_legacy = routes + [(None, 'ada', 'grokbot')]
+                self.assertEqual({r['id'] for r in read('grokbot', visibility=with_legacy)},
+                                 {named['id'], legacy['id']})
+                self.assertEqual(read('grokbot', visibility=[]), [])
+
     def test_history_is_scoped_and_paginated(self):
         outgoing = self.stage()
         self.stage(source="grokbot", recipient="muse")
