@@ -8,10 +8,19 @@ from .core import BridgeError
 EMBER = 'bits255.dots.ada_20261002'
 
 
-def reply_routes(policy):
+def is_reply_route(policy, conversation, sender, recipient):
+    if sender != EMBER or recipient == EMBER:
+        return False
+    return (conversation, sender, recipient) in reply_routes(policy, role=recipient)
+
+
+def reply_routes(policy, *, role=None):
+    """Find eligible reply routes involving role, or all routes if omitted."""
     leases = getattr(policy, 'session_leases', None)
     store = getattr(leases, 'store', None)
     roles = getattr(policy, 'session_dynamic_roles', ())
+    if role is not None and role != EMBER:
+        roles = (role,) if role in roles else ()
     if (not policy.multi_owner or not roles or store is None
             or getattr(store, 'sessions', None) is not leases
             or not callable(getattr(leases, 'row', None))):

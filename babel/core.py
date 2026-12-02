@@ -119,6 +119,8 @@ class Store:
         if "gone" not in {row[1] for row in self.db.execute("PRAGMA table_info(subscriptions)")}:
             self.db.execute("ALTER TABLE subscriptions ADD COLUMN gone INTEGER NOT NULL DEFAULT 0")
         self.db.execute("CREATE INDEX IF NOT EXISTS owner_rate ON messages(source_owner,created)")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS reply_evidence ON messages(source, recipient, conversation_id)
+            WHERE provenance='mcp' AND status IN ('queued','acknowledged')""")
         self.db.execute("PRAGMA user_version=4")
         self.db.commit()
         if str(self.path) != ":memory:":
@@ -186,8 +188,8 @@ class Store:
         with self.transaction():
             if policy:
                 policy.assert_route(conversation_id, source, recipient)
-            from .session_replies import reply_routes
-            reply_only = policy and (conversation_id,source,recipient) in reply_routes(policy)
+            from .session_replies import is_reply_route
+            reply_only = policy and is_reply_route(policy, conversation_id, source, recipient)
             if reply_only and not reply_to:
                 raise BridgeError("Auto-session return routes require reply_to an approved incoming message",403)
             existing = self.db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()

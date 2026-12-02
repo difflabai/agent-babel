@@ -8,7 +8,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 from .core import AGENTS, BridgeError, fields, MAX_HOPS
-from .session_replies import reply_routes
+from .session_replies import is_reply_route, reply_routes
 from . import directory
 
 TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}\Z")
@@ -102,7 +102,7 @@ class Policy:
             raise BridgeError("Invalid conversation route",403)
         self.assert_active(source); self.assert_active(recipient)
         if self.multi_owner:
-            if (conversation,source,recipient) not in self.routes and (conversation,source,recipient) not in reply_routes(self):
+            if (conversation,source,recipient) not in self.routes and not is_reply_route(self, conversation, source, recipient):
                 raise BridgeError("Conversation route is not permitted",403)
         elif conversation is not None or recipient not in self.agents[source][1]:
             raise BridgeError("Agent route is not permitted",403)
@@ -136,7 +136,7 @@ class Policy:
         if not self.multi_owner:
             return [(None,s,r) for s,entry in self.agents.items() for r in entry[1] if role in (s,r)]
         result=[]
-        for route in sorted(self.routes | reply_routes(self)):
+        for route in sorted(self.routes | reply_routes(self, role=role)):
             if role in route[1:]:
                 try: self.assert_route(*route)
                 except BridgeError: continue
@@ -187,7 +187,7 @@ class ScopedStore:
             kwargs["conversation_id"] = conversation
         # Only a current trusted return capability may extend a captured scope.
         if recipient not in self.recipients and (not self.policy or
-                (kwargs.get("conversation_id"),source,recipient) not in reply_routes(self.policy)):
+                not is_reply_route(self.policy, kwargs.get("conversation_id"), source, recipient)):
             raise BridgeError("Agent route is not permitted", 403)
         if self.policy:
             self.policy.assert_route(kwargs.get("conversation_id"),source,recipient)
