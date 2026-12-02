@@ -71,6 +71,15 @@ class SessionReplyTests(unittest.TestCase):
     def contacts(self, role=EMBER):
         return self.scope(role).contacts(role)
 
+    def test_single_route_checks_do_not_traverse_unrelated_leases(self):
+        self.incoming()
+        self.policy.session_dynamic_roles.add(OTHER)
+        with patch.object(self.leases, 'row', wraps=self.leases.row) as lookup:
+            self.policy.assert_route(CID, EMBER, WORKER)
+            self.assertIn((CID, EMBER, WORKER), self.policy.visible_pairs(WORKER))
+            self.assertGreater(lookup.call_count, 0)
+            self.assertTrue(all(args == (WORKER,) for args, _ in lookup.call_args_list))
+
     def test_approved_acknowledged_parent_discovery_reply_and_dedup(self):
         ember = self.scope()
         self.assertFalse(self.contacts())
