@@ -140,9 +140,16 @@ class Store:
 
     @staticmethod
     def visible_sql(visibility):
-        if visibility is None: return "",[]
-        if not visibility: return " AND 0",[]
-        return " AND ("+" OR ".join("(conversation_id IS ? AND source=? AND recipient=?)" for _ in visibility)+")",[v for route in visibility for v in route]
+        if visibility is None:
+            return "", []
+        if not visibility:
+            return " AND 0", []
+        # A legacy route has a NULL conversation. An empty BLOB is distinct
+        # from every text ID and gives both sides an equality-comparable key.
+        values = ", ".join("(?, ?, ?)" for _ in visibility)
+        args = [item for cid, sender, recipient in visibility
+                for item in (b"" if cid is None else cid, sender, recipient)]
+        return f" AND (COALESCE(conversation_id, X''), source, recipient) IN (VALUES {values})", args
 
     def close(self):
         self.db.close()
