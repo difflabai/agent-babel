@@ -397,9 +397,12 @@ class Store:
         subscriptions = self.db.execute("SELECT id,kind FROM subscriptions WHERE role=? AND active=1 AND expires>?",
                                         (message["recipient"], time.time())).fetchall()
         for subscription in subscriptions:
-            packet = body if subscription["kind"] == "mcp" else canonical({
+            # Only Grok routine wakes use the compact envelope; MCP webhook
+            # and native email subscriptions both carry the canonical
+            # metadata-only event payload.
+            packet = canonical({
                 "message_id": message["id"], "event": "bridge.message_ready",
-                "to": message["recipient"], "from": message["source"]})
+                "to": message["recipient"], "from": message["source"]}) if subscription["kind"] == "grok" else body
             self.db.execute("""INSERT OR IGNORE INTO outbox
                 (subscription_id,message_id,event_id,body,next_attempt) VALUES(?,?,?,?,?)""",
                 (subscription["id"], message["id"], event_id, packet, time.time()))
