@@ -29,6 +29,10 @@ COORDINATORS = {'bits255.dots.ada_20261002', 'bits255.grokbot.grok_20261002'}
 ROTATION = ('resume-token', 'resume-event.json', 'rotation-journal.json', 'token.pending')
 POLL_SECONDS = 20
 AUTH_RETRY_SECONDS = 300
+MAX_SUBMISSIONS = 8192
+# A validated entry (including its maximum-length ID) takes under 512 bytes
+# in our JSON encoding. The byte cap also bounds malformed input before parse.
+MAX_LEDGER_BYTES = MAX_SUBMISSIONS * 512
 
 
 class Deferred(RuntimeError):
@@ -191,14 +195,15 @@ class Delivery:
     def __init__(self, box, native, *, state_path=None):
         self.box, self.native = box, native
         self.path = state_path or box.path / 'account-wake-state.json'
+        self.scan_path = self.path.with_suffix('.scan.json')
         self.state = {'schema_version': 1, 'native_id': box.sid,
                       'participant': box.participant, 'submissions': {}}
         if self.path.exists() or self.path.is_symlink():
-            state = read_json(self.path)
+            state = read_json(self.path, MAX_LEDGER_BYTES)
             if set(state) != set(self.state) or any(state[k] != self.state[k] for k in
                                                    ('schema_version', 'native_id', 'participant')):
                 raise Quarantined('Retain mismatched delivery ledger')
-            if not isinstance(state['submissions'], dict) or len(state['submissions']) > 8192:
+            if not isinstance(state['submissions'], dict) or len(state['submissions']) > MAX_SUBMISSIONS:
                 raise Quarantined('Delivery ledger capacity reached')
             for mid, item in state['submissions'].items():
                 identifier(mid)
@@ -238,26 +243,47 @@ class Delivery:
         ensure_introduction(box, contacts)
         routes = {(row['recipient'], row['conversation_id']) for row in contacts
                   if row['recipient'] in COORDINATORS}
-        submitted, cursor = 0, 0
+        # Keep scan progress separate from the delivery ledger. Reaching the
+        # end wraps to earlier drafts approved late or rows previously claimed.
+        start = 0
+        repair_hint = False
+        if self.scan_path.exists() or self.scan_path.is_symlink():
+            try:
+                position = read_json(self.scan_path, 64)
+            except (ValueError, UnicodeError):
+                position = None
+            if type(position) is int and 0 <= position < 2**63:
+                start = position
+            else:
+                # The delivery ledger still prevents duplicate submission.
+                repair_hint = True
+        submitted, after = self.scan(routes, metadata, deadline, start)
+        if after != start or repair_hint:
+            write_json(self.scan_path, after)
+        return submitted
+
+    def scan(self, routes, metadata, deadline, cursor):
+        box = self.box
+        submitted = 0
         for _ in range(20):
             if time.monotonic() >= deadline:
-                return submitted
+                return submitted, cursor
             rows = box.call('receive_messages', {'limit': 50, 'after': cursor})['messages']
             if not isinstance(rows, list) or len(rows) > 50:
                 raise ValueError('Invalid inbox page')
             for row in rows:
                 if time.monotonic() >= deadline:
-                    return submitted
+                    return submitted, cursor
                 seq = row.get('seq')
                 if type(seq) is not int or seq <= cursor or row.get('recipient') != box.participant:
                     raise ValueError('Inbox context mismatch')
-                cursor = seq
+                previous, cursor = cursor, seq
                 mid = identifier(row['id'])
                 if mid in self.previous or mid in self.state['submissions']:
                     continue
                 if (row['source'], row['conversation_id']) not in routes:
                     continue
-                if len(self.state['submissions']) >= 8192:
+                if len(self.state['submissions']) >= MAX_SUBMISSIONS:
                     raise Quarantined('Delivery ledger full; retain history')
                 self.native.metadata(box.sid)  # No claiming closed threads.
                 claim = 'wake_' + hashlib.sha256((box.participant + ':' + box.sid + ':' + mid).encode()).hexdigest()
@@ -297,15 +323,15 @@ class Delivery:
                     # the stable claim remains reserved, never acknowledged.
                     del self.state['submissions'][mid]
                     self.persist()
-                    return submitted
+                    return submitted, previous
                 item['state'] = 'accepted'
                 self.persist()
                 submitted += 1
                 if submitted >= 3:
-                    return submitted
+                    return submitted, cursor
             if len(rows) < 50:
-                return submitted
-        return submitted
+                return submitted, 0
+        return submitted, cursor
 
 
 class Receiver:

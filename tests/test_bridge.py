@@ -230,6 +230,25 @@ class MCPTests(unittest.TestCase):
         self.assertTrue(self.call("acknowledge_message", {"message_id": row["id"]})["isError"])
         self.assertFalse(self.call("acknowledge_message", {"message_id": row["id"]}, "grokbot")["isError"])
 
+    def test_receive_messages_advertises_and_honors_native_inbox_cursors(self):
+        tools = self.rpc('tools/list')['result']['tools']
+        receive = next(tool for tool in tools if tool['name'] == 'receive_messages')
+        self.assertTrue({'after', 'after_created'} <= receive['inputSchema']['properties'].keys())
+        first, second = [self.store.stage('ada', 'grokbot', text)['message'] for text in ('first', 'second')]
+        for row in (first, second):
+            self.store.approve(row['id'])
+        # Use distinct, deterministic timestamps even on coarse system clocks.
+        with self.store.transaction():
+            self.store.db.executemany('UPDATE messages SET created=? WHERE id=?',
+                                      [(10, first['id']), (20, second['id'])])
+        for args in ({'limit': 50, 'after': first['seq']}, {'after_created': 10}):
+            result = self.call('receive_messages', args, role='grokbot')
+            self.assertFalse(result['isError'])
+            rows = json.loads(result['content'][0]['text'])['messages']
+            self.assertEqual([row['id'] for row in rows], [second['id']])
+        for args in ({'after': True}, {'after': -1}, {'after': 2**63}, {'after_created': 10**400}):
+            self.assertTrue(self.call('receive_messages', args, role='grokbot')['isError'])
+
     def test_invalid_jsonrpc_and_arguments(self):
         for request in ([], None, {"method": "ping"}, {"jsonrpc": "2.0", "method": 1},
                         {"jsonrpc": "2.0", "id": [], "method": "ping"}):

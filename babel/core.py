@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -271,17 +272,23 @@ class Store:
                 self.db.execute("UPDATE outbox SET status='canceled',last_error='message_canceled' WHERE message_id=? AND status IN ('pending','leased')", (message_id,))
             return self._row(message_id)
 
-    def inbox(self, recipient, limit=25, visibility=None):
+    def inbox(self, recipient, limit=25, visibility=None, after=0, after_created=None):
         agent(recipient)
+        if type(after) is not int or not 0 <= after < 2**63:
+            raise BridgeError('Invalid inbox cursor')
+        if after_created is not None:
+            if type(after_created) not in (int, float) or not 0 <= after_created <= sys.float_info.max:
+                raise BridgeError('Invalid inbox activation cutoff')
+            after_created = float(after_created)
         if type(limit) is not int or not 1 <= limit <= 50:
             raise BridgeError("limit must be an integer from 1 to 50")
         with self.lock:
-            clause,args=self.visible_sql(visibility)
+            clause, args = self.visible_sql(visibility)
             return [dict(r) for r in self.db.execute(
-                "SELECT * FROM messages WHERE recipient=? AND status='queued'"
+                "SELECT * FROM messages WHERE recipient=? AND status='queued' AND seq>? AND (? IS NULL OR created>?)"
                 " AND NOT EXISTS (SELECT 1 FROM message_claims c WHERE c.message_id=messages.id"
                 " AND c.completed=0 AND c.expires>?)"+clause+" ORDER BY seq LIMIT ?",
-                [recipient,time.time(),*args,limit])]
+                [recipient, after, after_created, after_created, time.time(), *args, limit])]
 
     def history(self, role=None, limit=100, before=None, visibility=None):
         if role is not None:

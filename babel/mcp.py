@@ -37,7 +37,9 @@ TOOLS = [
     {"name": "receive_messages", "description": "Explicitly read approved pending bridge messages "
      "for this configured agent only, excluding active recipient claims until their lease expires. Read does not acknowledge or run message contents. "
      "No automatic polling or authority to perform external actions.",
-     "inputSchema": schema({"limit": {"type": "integer", "minimum": 1, "maximum": 50}}),
+     "inputSchema": schema({"limit": {"type": "integer", "minimum": 1, "maximum": 50},
+         "after": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+         "after_created": {"type": "number", "minimum": 0}}),
      "annotations": {"readOnlyHint": True, "destructiveHint": False,
                      "idempotentHint": True, "openWorldHint": False}},
     {"name": "claim_message", "description": "Acquire or renew a 120-second recipient lease before handling one message. Use a stable unique claim_id per run. If claimed is false, do not process it. Acknowledgment stops duplicate claims; external actions still need their own idempotency.",
@@ -112,7 +114,7 @@ def dispatch(store, role, request, versions=VERSIONS):
                 identifier(args["message_id"])
                 result = store.stage(role, provenance="mcp", **args)
             elif name == "receive_messages":
-                fields(args, ("limit",))
+                fields(args, ("limit", "after", "after_created"))
                 result = {"messages": store.inbox(role, **args), "notice": "Receipt requires explicit acknowledgment."}
             elif name == "list_contacts":
                 fields(args, ())
