@@ -91,6 +91,53 @@ class AccountWakeTests(DispatcherTests, unittest.TestCase):
             self.assertNotIn(SID, receiver.rejected_inboxes)
         self.native.queue.assert_not_called()
 
+    def test_invalid_scan_hint_can_be_rebuilt_from_the_delivery_ledger(self):
+        self.assertEqual(self.delivery().step(), 1)
+        path = self.delivery().scan_path
+        wake.write_json(path, -1)
+        path.write_text('{')
+        self.assertEqual(self.delivery().step(), 0)
+        self.assertEqual(wake.read_json(path), 0)
+        self.assertEqual(self.native.queue.call_count, 1)
+
+    def test_full_accepted_ledger_can_be_reopened_without_replaying(self):
+        delivery = self.delivery()
+        for i in range(8192):
+            mid = f'accepted-message-{i:05d}'
+            binding = f'{self.box.participant}:{self.box.sid}:{mid}'.encode()
+            delivery.state['submissions'][mid] = {
+                'state': 'accepted', 'claim_id': 'wake_' + hashlib.sha256(binding).hexdigest(),
+                'fingerprint': 'f' * 64,
+            }
+        delivery.persist()
+        self.assertGreater(delivery.path.stat().st_size, 1024 * 1024)
+        self.rows[0]['id'] = 'accepted-message-00000'
+        self.assertEqual(self.delivery().step(), 0)
+        self.native.queue.assert_not_called()
+
+    def test_backlog_continues_across_polls_and_revisits_earlier_rows(self):
+        target = dict(self.rows[0], seq=1001)
+        older = [dict(target, seq=n, id=f'older-message-{n}', source='other.participant')
+                 for n in range(1, 1001)]
+        self.rows = older + [target]
+        remote = self.remote
+        def lookup(path, name, args, **kwargs):
+            if name in ('claim_message', 'message_status'):
+                # The fixture's default claim implementation uses self.rows[0].
+                with patch.object(self, 'rows', [target]):
+                    return remote(path, name, args, **kwargs)
+            return remote(path, name, args, **kwargs)
+        self.helper.call.side_effect = lookup
+        self.assertEqual(self.delivery().step(), 0)
+        self.assertEqual(self.delivery().step(), 1)
+        self.assertEqual(self.native.queue.call_count, 1)
+        # Earlier queued rows can become eligible between passes.
+        target = dict(older[0], source=EMBER)
+        self.rows = [target]
+        self.assertEqual(self.delivery().step(), 1)
+        self.assertEqual(self.delivery().step(), 0)
+        self.assertEqual(self.native.queue.call_count, 2)
+
     def test_unenrolled_loaded_thread_never_creates_identity_or_registration(self):
         before = set(self.helper.root.iterdir())
         with self.assertRaises(wake.Deferred):
