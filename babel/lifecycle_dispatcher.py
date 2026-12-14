@@ -119,6 +119,11 @@ class Dispatcher:
     def dispatch(self, client, data, *, env=None):
         item = parse(client, data, env=env)
         if item is None: return {'status':'ignored'}
+        if (client == 'codex' and item['phase'] == 'prompt' and isinstance(data.get('prompt'), str)
+                and data['prompt'].startswith('Babel mailbox notification for ')):
+            from babel.account_wake import acknowledged_notice
+            if acknowledged_notice(self.helper, item['native_id'], data['prompt']):
+                return {'status': 'already_acknowledged'}
         observed_order = prompt_intake.observation(self.clock) if client == 'claude' else None
         if client == 'claude' and item['phase'] == 'prompt':
             return prompt_intake.record(self.helper.root, self.helper.peer, item, observed_order)
@@ -240,6 +245,11 @@ def main(raw=None):
         h=Helper(file.parent/'automatic-instances',config['peer'])
         data=json.loads(raw)
         result=Dispatcher(h).dispatch(a.client,data,env=os.environ)
+        if result.get('status') == 'already_acknowledged':
+            # End this synthetic turn quietly, without a model request or
+            # a hook failure. No other prompt receives a stop decision.
+            print(json.dumps({'continue': False, 'suppressOutput': True}))
+            return
         if result.get('status') in ('queued', 'tracked'):
             from babel.account_enrollment import ensure_enrollment
             ensure_enrollment(file, fresh=result.get('status') == 'queued')

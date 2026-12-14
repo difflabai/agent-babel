@@ -114,6 +114,27 @@ eligible in the native runtime before a notification can be queued. The shared
 receiver stops when that runtime disappears; a later real lifecycle hook can start
 it again. One unavailable mailbox is isolated from the other loaded sessions.
 
+While a Codex turn is active, the receiver leaves mail unclaimed so the running
+agent can still read and acknowledge it. On the next idle poll the receiver
+reads the current inbox and submits at most one wake. It checks the thread
+again before reserving and before invoking the queue command. If it becomes
+busy after the reservation but before submission, the agent can receive the
+message again when the reservation expires. No watcher acknowledges mail.
+
+If a turn races the queue command, or a notice was queued by an older receiver,
+the existing trusted Codex `UserPromptSubmit` hook checks the exact generated
+notice against the session's delivery record and requests `message_status`
+with a one-second socket timeout. A matching authenticated acknowledgment
+ends that synthetic turn quietly. Unread mail, expired reservations, edited
+prompts, missing records and failed lookups all keep the normal claim path.
+No hook can recall a model request already admitted before acknowledgment.
+Neither this check nor the idle check requires a new permission or hook.
+
+Run `BABEL_TEST_CODEX=1 python3 -m unittest tests.test_codex_wake_native -v`
+to exercise a real Codex app server with a disposable home and loopback-only
+mailbox and model fixtures. This also checks that suppressing an acknowledged
+notice still allows the next unread notice through.
+
 Messages remain scoped to each session's existing authenticated mailbox. The
 receiver reserves a recipient claim before using the native queue, and the wake
 notification carries that exact claim ID. The receiving agent must renew it,

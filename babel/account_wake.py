@@ -170,6 +170,10 @@ def fingerprint(row):
     return hashlib.sha256(json.dumps({name: row.get(name) for name in names}, sort_keys=True).encode()).hexdigest()
 
 
+def wake_claim(box, mid):
+    return 'wake_' + hashlib.sha256((box.participant + ':' + box.sid + ':' + mid).encode()).hexdigest()
+
+
 def notice(box, mid, claim):
     import shlex
     if box.client == 'opencode':
@@ -191,6 +195,38 @@ def notice(box, mid, claim):
             'conversation with reply_to. Receipt is not task completion.')
 
 
+def acknowledged_notice(helper, sid, prompt):
+    """A final read-only check for a notice that raced the idle check.
+
+    Only an exact locally submitted notice with a matching authenticated
+    receipt can be suppressed. A lease expiry says nothing about receipt.
+    On failure leave the original renew-and-read path available to the agent.
+    """
+    match = re.match(r'Babel mailbox notification for (\S+)\. Message ID: (\S+)\. Reserved claim ID: ', prompt)
+    if not match:
+        return False
+    try:
+        participant, mid = match.groups()
+        identifier(mid)
+        box = Mailbox(helper.root.parent, helper, sid)
+        claim = wake_claim(box, mid)
+        if participant != box.participant or prompt != notice(box, mid, claim):
+            return False
+        ledger = read_json(box.path / 'account-wake-state.json', MAX_LEDGER_BYTES)
+        if (ledger['schema_version'] != 1 or ledger['native_id'] != sid
+                or ledger['participant'] != participant):
+            return False
+        # An idle thread can consume queue input before the CLI returns.
+        item = ledger['submissions'][mid]
+        if item['state'] not in ('submitting', 'accepted') or item['claim_id'] != claim:
+            return False
+        latest = box.call('message_status', {'message_id': mid}, timeout=1)['message']
+        return (latest['status'] == 'acknowledged' and latest['id'] == mid
+                and latest['recipient'] == participant and fingerprint(latest) == item['fingerprint'])
+    except Exception:
+        return False
+
+
 class Delivery:
     def __init__(self, box, native, *, state_path=None):
         self.box, self.native = box, native
@@ -207,7 +243,7 @@ class Delivery:
                 raise Quarantined('Delivery ledger capacity reached')
             for mid, item in state['submissions'].items():
                 identifier(mid)
-                claim = 'wake_' + hashlib.sha256((box.participant + ':' + box.sid + ':' + mid).encode()).hexdigest()
+                claim = wake_claim(box, mid)
                 if (not isinstance(item, dict) or set(item) != {'state', 'claim_id', 'fingerprint'}
                         or item.get('state') != 'accepted' or item.get('claim_id') != claim
                         or not re.fullmatch(r'[a-f0-9]{64}', str(item.get('fingerprint')))):
@@ -241,6 +277,11 @@ class Delivery:
         contacts = box.call('list_contacts', {})['contacts']
         from babel.account_introduction import ensure_introduction
         ensure_introduction(box, contacts)
+        # Codex drains its native queue only after the current turn. Keep
+        # mail visible to an agent polling during that turn, without taking
+        # a lease or advancing the cursor past work it may still need.
+        if box.client == 'codex' and metadata['status'] != 'idle':
+            return 0
         routes = {(row['recipient'], row['conversation_id']) for row in contacts
                   if row['recipient'] in COORDINATORS}
         # Keep scan progress separate from the delivery ledger. Reaching the
@@ -271,7 +312,7 @@ class Delivery:
             rows = box.call('receive_messages', {'limit': 50, 'after': cursor})['messages']
             if not isinstance(rows, list) or len(rows) > 50:
                 raise ValueError('Invalid inbox page')
-            for row in rows:
+            for index, row in enumerate(rows, 1):
                 if time.monotonic() >= deadline:
                     return submitted, cursor
                 seq = row.get('seq')
@@ -285,8 +326,10 @@ class Delivery:
                     continue
                 if len(self.state['submissions']) >= MAX_SUBMISSIONS:
                     raise Quarantined('Delivery ledger full; retain history')
-                self.native.metadata(box.sid)  # No claiming closed threads.
-                claim = 'wake_' + hashlib.sha256((box.participant + ':' + box.sid + ':' + mid).encode()).hexdigest()
+                current = self.native.metadata(box.sid)  # No claiming closed threads.
+                if box.client == 'codex' and current['status'] != 'idle':
+                    return submitted, previous
+                claim = wake_claim(box, mid)
                 fp = fingerprint(row)
                 item = {'state': 'reserving', 'claim_id': claim, 'fingerprint': fp}
                 self.state['submissions'][mid] = item
@@ -327,6 +370,11 @@ class Delivery:
                 item['state'] = 'accepted'
                 self.persist()
                 submitted += 1
+                # One wake may handle several messages. Re-read the inbox
+                # after Codex is idle again instead of queuing a batch.
+                if box.client == 'codex':
+                    end_of_inbox = index == len(rows) and len(rows) < 50
+                    return submitted, 0 if end_of_inbox else cursor
                 if submitted >= 3:
                     return submitted, cursor
             if len(rows) < 50:
