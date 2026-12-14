@@ -23,7 +23,7 @@ SID2 = '20000000-0000-4000-8000-000000000002'
 EMBER = 'bits255.dots.ada_20261002'
 
 
-class AccountWakeTests(DispatcherTests, unittest.TestCase):
+class AccountWakeFixture(DispatcherTests):
     def setUp(self):
         super().setUp()
         self.hook()
@@ -59,6 +59,119 @@ class AccountWakeTests(DispatcherTests, unittest.TestCase):
     def delivery(self):
         return wake.Delivery(self.box, self.native)
 
+
+class CodexWakeTests(AccountWakeFixture, unittest.TestCase):
+    def test_active_turn_leaves_mail_visible_and_does_not_wake_after_manual_ack(self):
+        delivery = self.delivery()
+        wake.write_json(delivery.scan_path, 12)
+        self.rows[0]['seq'] = 14
+        self.native.metadata.return_value['status'] = 'active'
+        with patch('babel.account_introduction.ensure_introduction') as introduce:
+            for _ in range(2):
+                self.assertEqual(self.delivery().step(), 0)
+            introduce.assert_called_with(self.box, [self.route])
+        self.assertEqual([c.args[1] for c in self.helper.call.call_args_list], ['list_contacts'] * 2)
+        self.assertEqual(wake.read_json(delivery.scan_path), 12)
+        self.assertFalse(delivery.path.exists())
+        self.rows.clear()  # The running agent claimed and acknowledged it.
+        self.native.metadata.return_value['status'] = 'idle'
+        self.assertEqual(self.delivery().step(), 0)
+        self.native.queue.assert_not_called()
+
+    def test_active_to_idle_queues_one_then_rechecks_the_inbox(self):
+        self.rows.append(dict(self.rows[0], id='another-message', seq=2))
+        self.native.metadata.return_value['status'] = 'active'
+        self.assertEqual(self.delivery().step(), 0)
+        self.native.metadata.return_value['status'] = 'idle'
+        self.assertEqual(self.delivery().step(), 1)
+        self.assertEqual(wake.read_json(self.delivery().scan_path), 1)
+        self.assertEqual(self.native.queue.call_count, 1)
+        self.rows.pop(0)
+        self.assertEqual(self.delivery().step(), 1)
+        self.assertEqual(self.delivery().step(), 0)
+        self.assertEqual(self.native.queue.call_count, 2)
+
+    def test_busy_after_inbox_read_preserves_next_unclaimed_row(self):
+        idle = self.native.metadata.return_value
+        self.native.metadata.side_effect = [idle, dict(idle, status='active')]
+        self.rows.insert(0, dict(self.rows[0], source='not.a.coordinator', id='skip-this-row'))
+        self.rows[1]['seq'] = 2
+        self.assertEqual(self.delivery().step(), 0)
+        self.assertEqual(wake.read_json(self.delivery().scan_path), 1)
+        self.assertFalse(self.delivery().path.exists())
+        self.assertNotIn('claim_message', [c.args[1] for c in self.helper.call.call_args_list])
+        self.native.queue.assert_not_called()
+        self.native.metadata.side_effect = None
+        self.rows.pop(0)
+        self.assertEqual(self.delivery().step(), 1)
+
+    def test_busy_between_claim_and_queue_is_retryable_with_the_same_claim(self):
+        self.native.queue.side_effect = native.NativeRejected('now active')
+        self.assertEqual(self.delivery().step(), 0)
+        self.assertFalse(self.delivery().state['submissions'])
+        self.assertFalse(self.delivery().scan_path.exists())
+        self.native.queue.side_effect = None
+        self.assertEqual(self.delivery().step(), 1)
+        claims = [c.args[2] for c in self.helper.call.call_args_list if c.args[1] == 'claim_message']
+        self.assertEqual(len(claims), 2)
+        self.assertEqual(*claims)
+
+    def test_only_exact_acknowledged_queue_input_stops_at_consumption(self):
+        self.assertEqual(self.delivery().step(), 1)
+        prompt = self.native.queue.call_args.args[2]
+        delivery = self.delivery()
+        original = delivery.path.read_bytes()
+        self.helper.call.reset_mock()
+        self.acked = True
+        before = self.records()
+        self.assertEqual(self.hook('UserPromptSubmit', turn_id=TURN, prompt=prompt),
+                         {'status': 'already_acknowledged'})
+        self.assertEqual(self.records(), before)
+        self.assertEqual(delivery.path.read_bytes(), original)
+        self.helper.call.assert_called_once_with(
+            self.box.path, 'message_status', {'message_id': self.rows[0]['id']},
+            credential=self.box.path / 'token', expected_digest=self.box.digest, timeout=1)
+        # A new notice can reach the hook before the native client returns.
+        item = delivery.state['submissions'][self.rows[0]['id']]
+        item['state'] = 'submitting'
+        delivery.persist()
+        self.assertTrue(wake.acknowledged_notice(self.helper, SID, prompt))
+        item['state'] = 'reserving'
+        delivery.persist()
+        self.assertFalse(wake.acknowledged_notice(self.helper, SID, prompt))
+
+    def test_unread_expired_offline_or_changed_messages_do_not_stop_a_turn(self):
+        self.assertEqual(self.delivery().step(), 1)
+        prompt = self.native.queue.call_args.args[2]
+        with patch.object(wake.time, 'time', return_value=time.time() + 600):
+            self.assertFalse(wake.acknowledged_notice(self.helper, SID, prompt))
+        for outcome in (TimeoutError(), {}, {'message': None},
+                        {'message': dict(self.rows[0], status='acknowledged', text='different')}):
+            with patch.object(self.helper, 'call', side_effect=[outcome]):
+                self.assertFalse(wake.acknowledged_notice(self.helper, SID, prompt))
+
+    def test_no_status_lookup_for_user_text_cross_session_or_missing_intent(self):
+        self.assertEqual(self.delivery().step(), 1)
+        prompt = self.native.queue.call_args.args[2]
+        self.helper.call.reset_mock()
+        self.acked = True
+        for text in (prompt + ' Can you explain?', 'Babel mailbox notification for a test',
+                     prompt.replace('wake_', 'wake_x'), prompt.replace(self.rows[0]['id'], 'another-message')):
+            self.assertFalse(wake.acknowledged_notice(self.helper, SID, text))
+        self.assertFalse(wake.acknowledged_notice(self.helper, SID2, prompt))
+        self.assertEqual(self.hook('UserPromptSubmit', turn_id=TURN, prompt=prompt, agent_id='child'),
+                         {'status': 'ignored'})
+        with patch('babel.account_wake.acknowledged_notice') as check:
+            self.hook('UserPromptSubmit', turn_id=TURN, prompt='Explain the notification.')
+            check.assert_not_called()
+        delivery = self.delivery()
+        delivery.state['submissions'].clear()
+        delivery.persist()
+        self.assertFalse(wake.acknowledged_notice(self.helper, SID, prompt))
+        self.helper.call.assert_not_called()
+
+
+class AccountWakeTests(AccountWakeFixture, unittest.TestCase):
     def test_rejected_polls_back_off_until_timeout_or_credential_rotation(self):
         receiver = object.__new__(wake.Receiver)
         receiver.root, receiver.helper, receiver.client = self.config, self.helper, self.box.client
@@ -418,9 +531,17 @@ class NativeFrameTests(unittest.TestCase):
                 ws.receive()
         self.assertLessEqual(ws.socket.recv.call_count, 3)
 
+    def test_active_or_moved_thread_rejects_before_the_queue_command(self):
+        instance = native.Native('/synthetic/socket')
+        for row in ({'cwd': '/task', 'status': 'active'}, {'cwd': '/moved', 'status': 'idle'}):
+            with patch.object(instance, 'metadata', return_value=row), patch.object(native.subprocess, 'run') as run:
+                with self.assertRaises(native.NativeRejected):
+                    instance.queue(SID, '/task', 'Synthetic notice', time.time() + 120)
+                run.assert_not_called()
+
     def test_expired_claim_never_calls_native_queue(self):
         instance = native.Native('/synthetic/socket', {'binary': '/synthetic/codex', 'target': '/synthetic/socket'})
-        with patch.object(instance, 'metadata', return_value={'cwd': '/task'}), \
+        with patch.object(instance, 'metadata', return_value={'cwd': '/task', 'status': 'idle'}), \
                 patch.object(native.subprocess, 'run') as run:
             with self.assertRaises(native.NativeUnavailable):
                 instance.queue(SID, '/task', 'Synthetic notice', time.time() + 1)
