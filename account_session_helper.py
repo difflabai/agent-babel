@@ -15,6 +15,7 @@ import secrets
 import ssl
 import stat
 import sys
+import tempfile
 import threading
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
@@ -60,9 +61,14 @@ def save(path,value):
 
 
 def replace(path,value):
-    tmp=path.with_name(path.name+'.pending')
-    save(tmp,value)
-    os.replace(tmp,path)
+    # A unique name: a killed hook's leftover must not block every later write.
+    fd,tmp=tempfile.mkstemp(prefix='.'+path.name+'-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'w') as f:
+            f.write(value);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
     fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
     try:os.fsync(fd)
     finally:os.close(fd)
@@ -80,6 +86,11 @@ def recover_rotation(path):
     if enrollment.exists() or enrollment.is_symlink():
         private(enrollment);manifest=json.loads(enrollment.read_text());manifest['sha256']=record['sha256']
         replace(enrollment,json.dumps(manifest)+'\n')
+    trusted=path/'trusted-enrollment.json'
+    if trusted.exists() or trusted.is_symlink():
+        # A turn during the rotation may have rewritten this with the old digest.
+        private(trusted);manifest=json.loads(trusted.read_text());manifest['sha256']=record['sha256']
+        replace(trusted,json.dumps(manifest,sort_keys=True)+'\n')
     if current==candidate:os.replace(candidate,path/'token')
     replace(path/'last-resume.json',json.dumps(record)+'\n')
     event=path/'resume-event.json'
@@ -178,16 +189,17 @@ class Helper:
                         private(candidate)
                         if manifest.exists() or manifest.is_symlink():
                             private(manifest);pending=json.loads(manifest.read_text())
-                    if pending!={'event_id':resume_event}:
+                    if not pending or pending.get('event_id')!=resume_event:
                         # An earlier resume may be accepted but never committed,
                         # or have aged out unsent. Refusing the newer one left the
                         # session locked out for good. Every resume may rotate to
                         # a new credential, so replace the pending one. Keep an
                         # accepted credential as the current token meanwhile.
-                        if pending and self.accepted_resume(ctx,pending.get('event_id')):
+                        if pending and not self.legacy and self.accepted_resume(ctx,pending,candidate):
                             replace(tokenfile,candidate.read_text().strip()+'\n')
-                        replace(candidate,self.token_factory()+'\n')
-                        replace(manifest,json.dumps({'event_id':resume_event}))
+                        fresh=self.token_factory()
+                        replace(candidate,fresh+'\n')
+                        replace(manifest,json.dumps({'event_id':resume_event,'sha256':hashlib.sha256(fresh.encode()).hexdigest()}))
                 token=candidate.read_text().strip();credential=candidate
             if not isinstance(token,str) or not 32<=len(token)<=256 or not all(c.isalnum() or c in '_-' for c in token):raise BridgeError('Invalid private session credential')
             request={'schema_version':2,**ctx,'sha256':hashlib.sha256(token.encode()).hexdigest()}
@@ -207,8 +219,12 @@ class Helper:
             return path,credential,request
         finally:os.close(fd)
 
-    def accepted_resume(self,ctx,event_id):
-        """Whether the operator's durable receipt covers this exact resume."""
+    def accepted_resume(self,ctx,pending,candidate):
+        """Whether the operator's durable receipt covers this exact credential."""
+        event_id=pending.get('event_id')
+        # A crash can leave a newer candidate beside an older manifest. Manifests
+        # written before digests were recorded could not reach that state.
+        if pending.get('sha256') not in (None,hashlib.sha256(candidate.read_text().strip().encode()).hexdigest()):return False
         if not isinstance(event_id,str) or not NATIVE.fullmatch(event_id):return False
         from babel.native_lifecycle import event_key
         folder=self.root/(ctx['client']+'-auto_'+local_key(self.peer,ctx))/'lifecycle-events'
@@ -226,7 +242,7 @@ class Helper:
         candidate,manifest=path/'resume-token',path/'resume-event.json'
         if not candidate.exists() or not manifest.exists():return False
         private(manifest)
-        if not self.accepted_resume(ctx,json.loads(manifest.read_text()).get('event_id')):return False
+        if not self.accepted_resume(ctx,json.loads(manifest.read_text()),candidate):return False
         self.verify(path,candidate)
         return True
 
@@ -262,23 +278,28 @@ class Helper:
 
     def verify(self,path,credential):
         import fcntl
-        fd=os.open(path/'lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
-        try:
-            fcntl.flock(fd,fcntl.LOCK_EX)
-            if not credential.exists() and (path/'last-resume.json').exists():credential=path/'token'
-            contacts=self.call(path,'list_contacts',{},credential)['contacts']
-            if self.legacy:
-                if not contacts or not any(c['recipient'] in ('bits255.dots.ada_20261002','bits255.grokbot.grok_20261002') for c in contacts):raise BridgeError('Legacy reporting grants unavailable',403)
-            elif len(contacts)!=1 or contacts[0]['recipient']!='bits255.dots.ada_20261002':raise BridgeError('Default reporting profile mismatch',403)
-            if credential.name=='resume-token':
-                # Journal only after authenticated confirmation. A crash between
-                # legacy metadata and token replacement is locally recoverable.
-                event=json.loads((path/'resume-event.json').read_text())
-                event['sha256']=hashlib.sha256(credential.read_text().strip().encode()).hexdigest()
-                replace(path/'rotation-journal.json',json.dumps(event)+'\n')
-                recover_rotation(path)
-            return {'verified':True,'contacts':contacts}
-        finally:os.close(fd)
+        if not credential.exists() and (path/'last-resume.json').exists():credential=path/'token'
+        private(credential)
+        digest=hashlib.sha256(credential.read_text().strip().encode()).hexdigest()
+        # Never hold the mailbox lock across the network: startup hooks have only
+        # a few seconds to take it, and a killed hook loses its resume evidence.
+        contacts=self.call(path,'list_contacts',{},credential,digest)['contacts']
+        if self.legacy:
+            if not contacts or not any(c['recipient'] in ('bits255.dots.ada_20261002','bits255.grokbot.grok_20261002') for c in contacts):raise BridgeError('Legacy reporting grants unavailable',403)
+        elif len(contacts)!=1 or contacts[0]['recipient']!='bits255.dots.ada_20261002':raise BridgeError('Default reporting profile mismatch',403)
+        if credential.name=='resume-token':
+            fd=os.open(path/'lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX)
+                # Another process may have committed or replaced it meanwhile.
+                if credential.exists() and hashlib.sha256(credential.read_text().strip().encode()).hexdigest()==digest:
+                    # Journal only after authenticated confirmation. A crash between
+                    # metadata and token replacement is locally recoverable.
+                    event=json.loads((path/'resume-event.json').read_text())
+                    replace(path/'rotation-journal.json',json.dumps({'event_id':event['event_id'],'sha256':digest})+'\n')
+                    recover_rotation(path)
+            finally:os.close(fd)
+        return {'verified':True,'contacts':contacts}
 
 
 def main():

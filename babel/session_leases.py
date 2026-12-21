@@ -11,9 +11,9 @@ import time
 from pathlib import Path
 from .core import BridgeError, fields
 from .participants import digest
+from .account_bootstrap import PEERS
 from .capacity import MAX_ACTIVE_SESSIONS, MAX_PROJECTED_PARTICIPANTS
 
-PEERS = frozenset(('mikkel@pop-os', 'work@pop-os', 'ntc@laptop'))
 EMBER = 'bits255.dots.ada_20261002'
 IDLE_SECONDS = 86400
 CLIENTS = frozenset(('codex', 'claude', 'cursor', 'opencode', 'grokbot'))

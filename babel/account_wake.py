@@ -28,7 +28,7 @@ from babel.native_receiver import Native, NativeUnavailable, NativeRejected
 COORDINATORS = {'bits255.dots.ada_20261002', 'bits255.grokbot.grok_20261002'}
 ROTATION = ('resume-token', 'resume-event.json', 'rotation-journal.json', 'token.pending')
 POLL_SECONDS = 20
-AUTH_RETRY_SECONDS = 300
+AUTH_RETRY_SECONDS = 20  # Doubles; a new session's enrollment takes seconds.
 MAX_AUTH_RETRY_SECONDS = 3600
 MAX_SUBMISSIONS = 8192
 # A validated entry (including its maximum-length ID) takes under 512 bytes

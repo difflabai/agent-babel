@@ -234,6 +234,19 @@ class AccountEnrollmentTests(unittest.TestCase):
         _,resume=self.event(kind='resume',sha='a'*64,observed=self.now-1,event_id='zzz-last-resume')
         self.drain();self.assertEqual(self.calls,[resume,turn])
 
+    def test_rejected_older_turns_do_not_hold_back_a_newer_resume(self):
+        self.enabled();self.event(observed=self.now-9);self.drain()
+        for index in range(6):
+            self.event(kind='turn',sha='b'*64,observed=self.now-8+index,event_id='native:refused-turn-'+str(index))
+        _,resume=self.event(kind='resume',sha='a'*64,observed=self.now-1,event_id='native:newer-resume')
+        def submit(peer,request,**kwargs):
+            if request['sha256']=='b'*64:raise enroll.OperatorRejected('unknown credential')
+            return self.accept(peer,request)
+        self.transport.submit.side_effect=submit
+        for _ in range(8):
+            self.drain();self.now+=21
+        self.assertIn(resume,self.calls)
+
     def test_ready_groups_are_not_skipped_when_more_than_scan_or_batch_capacity(self):
         self.enabled();events=[self.event(index) for index in range(1,enroll.SCAN_FOLDERS+5)]
         # Producers that were served first keep making work. Unserved sessions

@@ -11,7 +11,8 @@ from babel import account_wake as wake
 from babel.events import EventService
 from babel.native_lifecycle import event_key
 from tests.account_client_fixture import DispatcherTests, SID
-from tests.test_cloud import EventTests, config, policy
+from babel.wake import WakeConfig
+from tests.test_cloud import EventTests, GROK, config, policy
 
 EMBER = 'bits255.dots.ada_20261002'
 CTX = {'client': 'codex', 'native_id': SID}
@@ -80,6 +81,58 @@ class RotationRecoveryTests(DispatcherTests, unittest.TestCase):
         self.assertFalse((self.path / 'resume-token').exists())
         self.assertFalse((self.path / 'rotation-journal.json').exists())
 
+    def test_committed_resume_is_readable_after_an_interleaved_turn(self):
+        self.helper.call = Mock(return_value=CONTACTS)
+        event = self.resume('runtime-1')
+        self.helper.prepare(dict(CTX, kind='bootstrap', event_id='bootstrap:' + SID))
+        self.accept(event)
+        wake.finish_rotation(self.helper, 'codex', SID, wake.AuthRetry())
+        box = wake.Mailbox(self.helper.root.parent, self.helper, SID)
+        self.assertEqual(box.digest, hashlib.sha256(self.read('token').encode()).hexdigest())
+
+    def test_killed_hook_leftovers_do_not_block_rotation(self):
+        for name in ('token', 'resume-token', 'resume-event.json', 'trusted-enrollment.json'):
+            helper_module.save(self.path / (name + '.pending'), 'partial')
+        self.accept(self.resume('runtime-1'))
+        self.resume('runtime-2')
+
+    def test_crash_with_newer_candidate_keeps_the_valid_token(self):
+        self.accept(self.resume('runtime-1'))
+        valid = self.read('resume-token')
+        helper_module.replace(self.path / 'token', valid + '\n')
+        helper_module.replace(self.path / 'resume-token', 'synthetic-unregistered-credential-000000000000\n')
+        self.resume('runtime-2')
+        self.assertEqual(self.read('token'), valid)
+
+    def test_network_check_does_not_hold_the_mailbox_lock(self):
+        import fcntl
+        event = self.resume('runtime-1')
+        self.accept(event)
+
+        def respond(*args, **kwargs):
+            with open(self.path / 'lock') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return CONTACTS
+        self.helper.call = Mock(side_effect=respond)
+        wake.finish_rotation(self.helper, 'codex', SID, wake.AuthRetry())
+        self.assertFalse((self.path / 'resume-token').exists())
+
+    def test_resume_replaced_during_the_network_check_is_not_committed(self):
+        token = self.read('token')
+        self.accept(self.resume('runtime-1'))
+        self.helper.call = Mock(side_effect=lambda *a, **k: (self.resume('runtime-2'), CONTACTS)[1])
+        accepted = self.read('resume-token')
+        wake.finish_rotation(self.helper, 'codex', SID, wake.AuthRetry())
+        self.assertNotEqual(token, accepted)
+        self.assertEqual(self.read('token'), accepted)
+        self.assertTrue((self.path / 'resume-token').exists())
+
+    def test_every_operator_account_is_accepted_by_the_client(self):
+        from babel.account_bootstrap import PEERS
+        from babel.session_leases import PEERS as server_peers
+        self.assertEqual(PEERS, server_peers)
+        self.assertIn('ntc@laptop', PEERS)
+
     def test_rejected_resume_backs_off_then_a_new_one_is_tried(self):
         self.accept(self.resume('runtime-1'))
         self.helper.call = Mock(side_effect=denied())
@@ -125,13 +178,13 @@ class AuthRetryTests(unittest.TestCase):
         retry = wake.AuthRetry()
         with patch.object(wake.time, 'monotonic', return_value=0):
             delays = []
-            for _ in range(6):
+            for _ in range(10):
                 retry.reject('a')
                 delays.append(retry.delay)
-            self.assertEqual(delays, [300, 600, 1200, 2400, 3600, 3600])
+            self.assertEqual(delays, [20, 40, 80, 160, 320, 640, 1280, 2560, 3600, 3600])
             retry.check('b')
             retry.reject('b')
-            self.assertEqual(retry.delay, 300)
+            self.assertEqual(retry.delay, 20)
 
 
 class RejectedWakeTests(EventTests):
@@ -165,6 +218,17 @@ class RejectedWakeTests(EventTests):
         self.assertEqual(self.store.db.execute('SELECT event_id FROM outbox').fetchone()[0], event)
         self.assertEqual(self.service.requeue_rejected('grokbot'), 0)
 
+    def test_requeue_follows_a_replaced_destination(self):
+        self.dead_wake(404)
+        value = {'enabled': True, 'callback_hosts': {'grokbot': ['grok.example.com']},
+                 'grok': {'enabled': True, 'url': 'https://grok.example.com/replacement', 'sender_key': GROK}}
+        self.service = EventService(self.store, policy(), WakeConfig(value), self.transport)
+        self.transport.status = 200
+        self.assertEqual(self.service.requeue_rejected('grokbot'), 1)
+        self.assertTrue(self.service.process_one())
+        self.assertEqual(self.transport.calls[-1][1], 'https://grok.example.com/replacement')
+        self.assertEqual(self.store.wake_status()['notifications'], {'accepted': 1})
+
     def test_requeue_skips_acknowledged_messages(self):
         row, _ = self.dead_wake()
         self.store.acknowledge(row['id'], 'grokbot')
@@ -177,6 +241,7 @@ def load_tests(loader, tests, pattern):
     for case in (RotationRecoveryTests, AuthRetryTests):
         suite.addTests(loader.loadTestsFromTestCase(case))
     for name in ('test_rejection_status_is_recorded_without_destination_or_key',
-                 'test_requeue_retries_unread_only_with_the_same_event', 'test_requeue_skips_acknowledged_messages'):
+                 'test_requeue_retries_unread_only_with_the_same_event',
+                 'test_requeue_follows_a_replaced_destination', 'test_requeue_skips_acknowledged_messages'):
         suite.addTest(RejectedWakeTests(name))
     return suite

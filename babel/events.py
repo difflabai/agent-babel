@@ -364,17 +364,28 @@ class EventService:
     def requeue_rejected(self, role):
         """Operator recovery after repairing a rejected wake destination.
 
-        Only unread messages on a current subscription are retried. The outbox
-        row is reused, so its event ID and deduplication stay unchanged.
+        Only unread messages are retried, on the role's current subscription of
+        the same kind: a replaced URL has a new subscription. The outbox row is
+        reused, so its event ID and deduplication stay unchanged.
         """
         self.policy.assert_active(role)
+        now, count = time.time(), 0
         with self.store.transaction():
-            return self.store.db.execute("""UPDATE outbox SET status='pending',attempts=0,next_attempt=?,
-                last_error='operator_requeued',lease_token=NULL,lease_until=NULL
-                WHERE status='dead' AND subscription_id IN
-                    (SELECT id FROM subscriptions WHERE role=? AND active=1 AND expires>?)
-                AND message_id IN (SELECT id FROM messages WHERE status='queued' AND recipient=?)""",
-                (time.time(), role, time.time(), role)).rowcount
+            current = {row["kind"]: row["id"] for row in self.store.db.execute(
+                "SELECT id,kind FROM subscriptions WHERE role=? AND active=1 AND expires>? ORDER BY created", (role, now)).fetchall()}
+            for kind, sid in current.items():
+                rows = self.store.db.execute("""SELECT o.seq,o.message_id FROM outbox o
+                    JOIN subscriptions s ON s.id=o.subscription_id JOIN messages m ON m.id=o.message_id
+                    WHERE o.status='dead' AND s.role=? AND s.kind=? AND (s.id=? OR s.active=0)
+                    AND m.status='queued' AND m.recipient=? ORDER BY o.seq DESC""", (role, kind, sid, role)).fetchall()
+                for row in rows:
+                    if self.store.db.execute("SELECT 1 FROM outbox WHERE subscription_id=? AND message_id=? AND seq!=?",
+                                             (sid, row["message_id"], row["seq"])).fetchone():
+                        continue  # The current subscription already has this wake.
+                    self.store.db.execute("""UPDATE outbox SET subscription_id=?,status='pending',attempts=0,next_attempt=?,
+                        last_error='operator_requeued',lease_token=NULL,lease_until=NULL WHERE seq=?""", (sid, now, row["seq"]))
+                    count += 1
+        return count
 
     def send_mcp(self, s, row):
         old = s["old_secret"] if s["rotate_until"] and s["rotate_until"] > time.time() else None

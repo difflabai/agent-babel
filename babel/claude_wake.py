@@ -4,6 +4,7 @@ The account launcher adds the native preview opt-in, never permission flags.
 Its private temporary handshake is not an enrollment or session registry.
 """
 import argparse
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -152,7 +153,7 @@ class Channel:
                 state = 'waiting for actual SessionStart or enrolled mailbox'
             except Quarantined:
                 state = 'delivery uncertain; retain ledger for reconciliation'
-            except (BridgeError, OSError, ValueError, KeyError):
+            except (BridgeError, HTTPException, OSError, ValueError, KeyError):
                 state = 'unavailable; messages remain queued'
             if state != last:
                 self.diagnostic('Babel Claude channel: ' + state + '.')
