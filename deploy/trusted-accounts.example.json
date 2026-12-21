@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "accounts": {
+    "mikkel@pop-os": {"enabled": false, "clients": ["codex", "claude", "cursor", "opencode", "grokbot"]},
+    "work@pop-os": {"enabled": false, "clients": ["codex", "claude", "cursor", "opencode", "grokbot"]}
+  },
+  "max_active": 16,
+  "max_records": 4096,
+  "excluded_participants": ["bits255.dots.ada_20261002", "bits255.grokbot.grok_20261002"]
+}

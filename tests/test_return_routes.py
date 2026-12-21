@@ -71,7 +71,8 @@ class ReturnRouteTests(unittest.TestCase):
         subscriptions_before = [dict(r) for r in self.store.db.execute('SELECT * FROM subscriptions')]
         self.assertTrue(self.decide()['changed'])
         p = self.policy()
-        self.assertIn({'recipient':source, 'conversation_id':cid}, self.scoped(EMBER).contacts(EMBER))
+        contacts = self.scoped(EMBER).contacts(EMBER)
+        self.assertIn((source, cid), [(c['recipient'], c['conversation_id']) for c in contacts])
         with self.assertRaises(BridgeError): p.assert_route(other['conversation'], EMBER, other['participant'])
         with self.assertRaises(BridgeError): p.assert_route(cid, ADA, source)
         reply = self.scoped(EMBER).stage(EMBER, source, message_id='synthetic-reply-0001',
@@ -473,7 +474,8 @@ class OperatorCLITests(unittest.TestCase):
                 args=dict(sender=EMBER,recipient=mailbox['participant'],conversation=mailbox['conversation'],peer=PEER,native_id=SID)
                 operator.return_routes.decide(operator.authorized_policy(base),action='grant',operation_id='gateway-operator-grant',**args)
                 result,contacts=tool(TOKENS[EMBER],'list_contacts',{})
-                self.assertIn({'recipient':mailbox['participant'],'conversation_id':mailbox['conversation']},contacts['contacts'])
+                self.assertIn((mailbox['participant'], mailbox['conversation']),
+                              [(c['recipient'], c['conversation_id']) for c in contacts['contacts']])
                 result,sent=tool(TOKENS[EMBER],'stage_message',dict(recipient=mailbox['participant'],conversation_id=mailbox['conversation'],message_id='gateway-selected-return',text='Selected synthetic operator return message.'))
                 self.assertFalse(result['isError']);self.assertEqual(sent['message']['status'],'queued')
                 result,received=tool(TOKENS['auto'],'receive_messages',{})

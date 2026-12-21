@@ -189,6 +189,31 @@ class EventTests(unittest.TestCase):
         self.assertEqual(self.store.wake_status()["active_subscriptions"],0)
         self.assertEqual(self.store.wake_status()["notifications"],{"dead":1})
 
+    def test_late_gone_response_after_lease_reassignment(self):
+        self.subscribe()
+        self.approved()
+        def late_response(*args):
+            self.assertIsNotNone(self.service.claim(time.time() + 60))
+            return 410, False
+        with patch.object(self.service, 'send_mcp', side_effect=late_response):
+            self.service.process_one()
+        status = self.store.wake_status()
+        self.assertEqual(status['active_subscriptions'], 1)
+        self.assertEqual(status['notifications'], {'leased': 1})
+
+    def test_late_gone_response_after_renewal_retries_delivery(self):
+        self.subscribe()
+        self.approved()
+        def renew(*args):
+            self.subscribe(ttlMs=60000)
+            return 410, False
+        with patch.object(self.service, 'send_mcp', side_effect=renew):
+            self.service.process_one()
+        self.assertEqual(self.store.wake_status()['active_subscriptions'], 1)
+        self.assertEqual(self.store.wake_status()['notifications'], {'pending': 1})
+        self.assertTrue(self.service.process_one(time.time() + 60))
+        self.assertEqual(self.store.wake_status()['notifications'], {'accepted': 1})
+
     def test_unsubscribe_cancel_and_identity_isolation(self):
         self.subscribe(); self.approved()
         params={"name":EVENT_NAME,"arguments":{"recipient":"ada"},"delivery":{"mode":"webhook","url":"https://ada.example.com/callback"}}

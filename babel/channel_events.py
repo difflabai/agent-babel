@@ -19,7 +19,7 @@ from .events import EVENT_NAME, canonical, iso
 STREAM_HEADER = "Babel-Event-Stream"
 STREAM_VERSION = "approved-v1"
 MAX_STREAMS = 8
-MAX_EVENTS = 10000  # Same bound as durable message storage; no unbounded dedupe.
+MAX_EVENTS = 10000  # Per-stream replay/dedupe bound, separate from retained history.
 STREAM_SECONDS = 300
 HEARTBEAT_SECONDS = 15
 EVENT_INTERVAL = 1  # At most 60 metadata notifications/minute per stream.

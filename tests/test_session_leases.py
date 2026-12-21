@@ -52,7 +52,8 @@ class LeaseTests(unittest.TestCase):
     def test_new_profile_outbound_ember_only_and_existing_both_sisters_unchanged(self):
         b=self.boot();p=self.leases.project(self.base);self.store.sync_policy(p)
         self.assertEqual(p.authenticate('Bearer '+TOKENS['auto']),b['participant'])
-        self.assertEqual(self.scoped(b['participant']).contacts(b['participant']),[{'recipient':EMBER,'conversation_id':b['conversation']}])
+        contacts = self.scoped(b['participant']).contacts(b['participant'])
+        self.assertEqual([(c['recipient'], c['conversation_id']) for c in contacts], [(EMBER, b['conversation'])])
         self.assertEqual({c['recipient'] for c in self.scoped(MANUAL).contacts(MANUAL)},{EMBER,ADA})
         self.assertEqual(p.participants[ADA],self.base.participants[ADA])
         with self.assertRaises(BridgeError):p.assert_route(b['conversation'],EMBER,b['participant'])
@@ -74,7 +75,8 @@ class LeaseTests(unittest.TestCase):
         self.now=b['deadline'];p=self.leases.project(self.base)
         with self.assertRaises(BridgeError):p.authenticate('Bearer '+TOKENS['auto'])
         self.assertEqual(self.leases.row(b['participant'])['state'],'idle_expired')
-        self.assertEqual(self.scoped(EMBER).contacts(EMBER),[{'recipient':MANUAL,'conversation_id':'manual_ember_chat'}])
+        contacts = self.scoped(EMBER).contacts(EMBER)
+        self.assertEqual([(c['recipient'], c['conversation_id']) for c in contacts], [(MANUAL, 'manual_ember_chat')])
     def test_report_renewal_server_time_and_retry_is_not_activity(self):
         b=self.boot();self.now+=600;result=self.send(b);deadline=self.now+IDLE_SECONDS
         self.assertEqual(self.leases.row(b['participant'])['deadline'],deadline)
@@ -126,7 +128,8 @@ class LeaseTests(unittest.TestCase):
         cfg=accounts();cfg['accounts']['ntc@laptop']={'enabled':True,'clients':['codex']}
         self.leases=SessionLeases(self.store,cfg,clock=lambda:self.now)
         b=self.boot(peer='ntc@laptop');deadline=b['deadline']
-        self.assertEqual(self.scoped(b['participant']).contacts(b['participant']),[{'recipient':EMBER,'conversation_id':b['conversation']}])
+        contacts = self.scoped(b['participant']).contacts(b['participant'])
+        self.assertEqual([(c['recipient'], c['conversation_id']) for c in contacts], [(EMBER, b['conversation'])])
         self.assertEqual(self.send(b)['message']['status'],'queued')
         self.now+=100
         self.assertEqual(self.boot(peer='ntc@laptop'),b)
@@ -139,6 +142,37 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM trusted_sessions').fetchone()[0],2)
         self.assertEqual(len(self.store.history()),1)
         with self.assertRaises(BridgeError):self.boot(token='rotated',kind='resume',event='resume-event-0001')
+    def test_1024_sessions_with_full_static_policy_and_request_budgets(self):
+        cfg=fixture(self.now)
+        for index in range(61):
+            pid='bits255.codex.static_'+str(index)
+            cfg['participants'][pid]=dict(cfg['participants'][MANUAL],
+                session='static_'+str(index),sha256=sha('static-credential-'+str(index)))
+        self.base=Policy(cfg)
+        self.leases=SessionLeases(self.store,accounts(cap=1024,records=4096),clock=lambda:self.now)
+        admitted=[]
+        for index in range(1024):
+            token='synthetic-session-credential-'+str(index).zfill(12)
+            result=self.leases.bootstrap(self.base,peer='mikkel@pop-os' if index%2 else 'work@pop-os',
+                client='codex',native_id='capacity-session-'+str(index),sha256=sha(token),
+                event_id='capacity-bootstrap-'+str(index),kind='bootstrap')
+            admitted.append((result,token))
+        policy=self.leases.project(self.base)
+        self.assertEqual(len(policy.participants),1088)
+        self.assertEqual(len(policy.session_dynamic_roles),1024)
+        self.assertEqual(len(policy.conversations),1026)
+        for pid in self.base.participants:policy.limit_request(pid)
+        for result,token in admitted:
+            self.assertEqual(policy.authenticate('Bearer '+token),result['participant'])
+            policy.assert_route(result['conversation'],result['participant'],EMBER)
+        self.assertEqual(len(policy.requests),1088)
+        with self.assertRaisesRegex(BridgeError,'Trusted active-session capacity'):
+            self.leases.bootstrap(self.base,peer='mikkel@pop-os',client='codex',
+                native_id='capacity-overflow',sha256=sha('overflow-credential'),
+                event_id='capacity-overflow-event',kind='bootstrap')
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM trusted_sessions').fetchone()[0],1024)
+        with self.assertRaisesRegex(BridgeError,'capacity must be explicitly bounded'):
+            SessionLeases(self.store,accounts(cap=1025,records=4096),clock=lambda:self.now)
     def test_history_capacity_fail_closed_without_deletion(self):
         self.leases.config.update(max_active=1,max_records=1);b=self.boot();self.now=b['deadline']
         with self.assertRaises(BridgeError) as exc:self.boot(FORK,'fork')
@@ -344,7 +378,7 @@ class MigrationTests(unittest.TestCase):
         reverted=rollback_policy(self.cfg,self.store)
         self.assertEqual(reverted['participants'][MANUAL]['state'],'revoked');self.assertEqual(reverted['conversations'],self.cfg['conversations'])
         self.store.sessions=None;self.store.sync_policy(Policy(reverted))
-    def test_unknown_native_clients_can_migrate_by_account_instance_only(self):
+    def test_legacy_migration_alias_remains_available_for_adoption(self):
         cfg=copy.deepcopy(self.cfg);pid='bits255.opencode.legacy_01'
         cfg['participants'][pid]=dict(cfg['participants'][MANUAL],client='opencode',session='legacy_01',sha256=sha(TOKENS['fork']))
         cfg['conversations']['old_opencode_report']={'state':'active','participants':[pid,EMBER],'routes':[{'sender':pid,'recipient':EMBER}]}
@@ -353,6 +387,10 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(BridgeError):self.leases.bootstrap(base,peer='mikkel@pop-os',client='opencode',native_id=native,sha256=sha(TOKENS['auto']),event_id='startup-event-01')
         result=self.leases.adopt(base,peer='mikkel@pop-os',participant=pid,native_id=native)
         self.assertEqual(result['participant'],pid)
+        native_session = self.leases.bootstrap(base, peer='mikkel@pop-os', client='opencode',
+            native_id='ses_fixture1234', sha256=sha(TOKENS['auto']), event_id='startup-event-02')
+        self.assertNotEqual(native_session['participant'], pid)
+
 
 class CollectorTests(unittest.TestCase):
     def test_digest_only_collector_fair_progress_retries_and_server_idempotence(self):

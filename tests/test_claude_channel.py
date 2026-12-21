@@ -397,22 +397,24 @@ class SocketTests(unittest.TestCase):
     def test_cross_store_commit_signal_replay_and_private_single_listener(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bridge.sqlite3"
-            store = Store(path); writer = Store(path); policy = Policy(config())
+            cfg = config()
+            store = Store(path); writer = Store(path); policy = Policy(cfg)
             store.sync_policy(policy); writer.sync_policy(policy)
             source = ApprovalSource(store, [CLAUDE])
             try:
                 with self.assertRaises(BridgeError): ApprovalSource(store, [CLAUDE])
                 before = store.approval_generation
-                script = """import sys
+                script = """import json, sys
 from babel.core import Store
 from babel.auth import Policy
-from tests.test_claude_channel import config, conversation, EMBER, CLAUDE
-store=Store(sys.argv[1]); policy=Policy(config()); store.sync_policy(policy)
+from tests.test_claude_channel import conversation, EMBER, CLAUDE
+store=Store(sys.argv[1]); policy=Policy(json.load(sys.stdin)); store.sync_policy(policy)
 store.stage(EMBER, CLAUDE, 'private synthetic text', message_id='synthetic-message-001',
             conversation_id=conversation(), policy=policy)
 store.close()
 """
-                subprocess.run([sys.executable, "-c", script, str(path)], check=True, capture_output=True, timeout=5)
+                subprocess.run([sys.executable, "-c", script, str(path)], input=json.dumps(cfg).encode(),
+                               check=True, capture_output=True, timeout=5)
                 deadline = time.monotonic() + 2
                 with store.approval_condition:
                     while store.approval_generation == before and time.monotonic() < deadline:

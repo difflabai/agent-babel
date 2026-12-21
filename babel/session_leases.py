@@ -11,12 +11,13 @@ import time
 from pathlib import Path
 from .core import BridgeError, fields
 from .participants import digest
+from .capacity import MAX_ACTIVE_SESSIONS, MAX_PROJECTED_PARTICIPANTS
 
 PEERS = frozenset(('mikkel@pop-os', 'work@pop-os', 'ntc@laptop'))
 EMBER = 'bits255.dots.ada_20261002'
 IDLE_SECONDS = 86400
 CLIENTS = frozenset(('codex', 'claude', 'cursor', 'opencode', 'grokbot'))
-AUTOMATIC_CLIENTS = frozenset(('codex','claude','cursor'))
+AUTOMATIC_CLIENTS = frozenset(('codex','claude','cursor','opencode'))
 NATIVE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_:-]{7,127}\Z')
 SHA = re.compile(r'[a-f0-9]{64}\Z')
 
@@ -59,7 +60,7 @@ class SessionLeases:
                     or not entry['clients'] or set(entry['clients']) - CLIENTS
                     or len(set(entry['clients'])) != len(entry['clients'])):
                 raise BridgeError('Explicit account client allowlist required')
-        for key, cap in (('max_active', 32), ('max_records', 4096)):
+        for key, cap in (('max_active', MAX_ACTIVE_SESSIONS), ('max_records', 4096)):
             if type(config[key]) is not int or not 1 <= config[key] <= cap:
                 raise BridgeError('Trusted-session capacity must be explicitly bounded')
         if config['max_records'] < config['max_active']:
@@ -161,12 +162,12 @@ class SessionLeases:
         count = sum(r['participant'] != pid for r in active)
         if count >= self.config['max_active']:
             raise BridgeError('Trusted active-session capacity reached', 429)
-        # Explicit policy stays at its existing64-record limits. The additive
-        # overlay is independently bounded to32 leases (<=96 roles/conversations
-        # in RAM); durable inactive automatic records are never projected.
+        # The static policy retains its 64-record bounds. The runtime overlay
+        # adds up to 1024 active leases; inactive automatic records stay durable
+        # but are never projected into authorization.
         dynamic=self.store.db.execute("SELECT COUNT(*) FROM trusted_sessions WHERE state='active' AND profile='ember_outbound' AND participant!=?",(pid,)).fetchone()[0]
         slot=int(pid not in base.participants)
-        if len(base.participants)-len(getattr(base,'session_dynamic_roles',()))+dynamic+slot>96 or len(base.conversations)-len(getattr(base,'session_conversations',()))+dynamic+slot>96:
+        if len(base.participants)-len(getattr(base,'session_dynamic_roles',()))+dynamic+slot>MAX_PROJECTED_PARTICIPANTS or len(base.conversations)-len(getattr(base,'session_conversations',()))+dynamic+slot>MAX_PROJECTED_PARTICIPANTS:
             raise BridgeError('Authorization projection capacity reached',429)
 
     @staticmethod
@@ -219,6 +220,8 @@ class SessionLeases:
             if bound:pid,cid=bound['participant'],bound['conversation']
             row = self.row(pid)
             adopted=bool(row and row['profile']=='existing_grants')
+            if not row and native_id.startswith('legacy:'):
+                raise BridgeError('Legacy migration aliases require adoption of the existing mailbox', 409)
             if not row and client not in AUTOMATIC_CLIENTS:
                 raise BridgeError('Automatic native adapter not implemented; existing account-proven migration only',403)
             if adopted:
@@ -430,7 +433,7 @@ class SessionLeases:
                     continue
                 if pid in policy.participants or cid in policy.conversations:
                     raise BridgeError('Automatic identity conflicts with explicit policy',409)
-                if len(policy.participants)>=96 or len(policy.conversations)>=96:
+                if len(policy.participants)>=MAX_PROJECTED_PARTICIPANTS or len(policy.conversations)>=MAX_PROJECTED_PARTICIPANTS:
                     raise BridgeError('Authorization projection capacity reached',429)
                 entry={'owner':'bits255','client':row['client'],'session':pid.split('.')[2],
                        'state':'active','accepted':True,'activated_at':int(row['activated']),

@@ -8,6 +8,9 @@ import threading
 import time
 from urllib.parse import urlsplit
 from .core import AGENTS, BridgeError, fields, MAX_HOPS
+from .session_replies import is_reply_route, reply_routes
+from . import directory
+from .capacity import MAX_PROJECTED_PARTICIPANTS
 
 TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
@@ -102,7 +105,7 @@ class Policy:
             raise BridgeError("Invalid conversation route",403)
         self.assert_active(source); self.assert_active(recipient)
         if self.multi_owner:
-            if (conversation,source,recipient) not in self.routes:
+            if (conversation,source,recipient) not in self.routes and not is_reply_route(self, conversation, source, recipient):
                 raise BridgeError("Conversation route is not permitted",403)
             if (conversation,source,recipient) in getattr(self, 'return_route_additions', {}):
                 self.return_route_guard.assert_route(self, (conversation,source,recipient))
@@ -138,7 +141,7 @@ class Policy:
         if not self.multi_owner:
             return [(None,s,r) for s,entry in self.agents.items() for r in entry[1] if role in (s,r)]
         result=[]
-        for route in sorted(self.routes):
+        for route in sorted(self.routes | reply_routes(self, role=role)):
             if role in route[1:]:
                 try: self.assert_route(*route)
                 except BridgeError: continue
@@ -151,7 +154,7 @@ class Policy:
         with self.lock:
             for key in list(self.requests):
                 if not self.requests[key] or self.requests[key][-1]<=now-60: self.requests.pop(key,None)
-            if role not in self.requests and len(self.requests)>=128:
+            if role not in self.requests and len(self.requests)>=MAX_PROJECTED_PARTICIPANTS:
                 raise BridgeError("Request budget capacity reached",429)
             entries = [t for t in self.requests.get(role, ()) if t > now - 60]
             if len(entries) >= 120:
@@ -185,22 +188,29 @@ class ScopedStore:
 
     def stage(self, source, recipient, **kwargs):
         self.guard()
-        if not isinstance(source,str) or not isinstance(recipient,str) or source != self.role or recipient not in self.recipients:
+        if not isinstance(source,str) or not isinstance(recipient,str) or source != self.role:
+            raise BridgeError("Agent route is not permitted", 403)
+        parent = kwargs.get("reply_to")
+        parent_row = self.message_status(parent, self.role) if parent else None
+        recipient, conversation = directory.resolve(self.policy, source, recipient,
+            kwargs.get("conversation_id"), self.contacts(self.role), parent_row)
+        if conversation is not None:
+            kwargs["conversation_id"] = conversation
+        if recipient not in self.recipients and (not self.policy or
+                not is_reply_route(self.policy, kwargs.get("conversation_id"), source, recipient)):
             raise BridgeError("Agent route is not permitted", 403)
         if self.policy:
             self.policy.assert_route(kwargs.get("conversation_id"),source,recipient)
             kwargs["policy"]=self.policy
-        parent = kwargs.get("reply_to")
-        if parent:
-            self.message_status(parent, self.role)
-        return self.store.stage(source, recipient, **kwargs)
+        result = self.store.stage(source, recipient, **kwargs)
+        return {**result, "message": directory.annotate(self.policy, result["message"])}
 
     def inbox(self, role, **kwargs):
         self.guard()
         if role != self.role:
             raise BridgeError("Agent identity mismatch", 403)
         if self.policy: kwargs["visibility"]=self.policy.visible_pairs(role)
-        return self.store.inbox(role, **kwargs)
+        return [directory.annotate(self.policy, row) for row in self.store.inbox(role, **kwargs)]
 
     def contacts(self, role):
         self.guard()
@@ -210,8 +220,7 @@ class ScopedStore:
             routes=self.policy.visible_pairs(role)
         else:
             routes=[(None,role,recipient) for recipient in sorted(self.recipients)]
-        return [{"recipient":recipient,"conversation_id":conversation}
-                for conversation,source,recipient in routes if source==role]
+        return directory.contacts(self.policy, role, routes)
 
     def acknowledge(self, message_id, role, claim_id=None):
         self.guard()
@@ -222,14 +231,14 @@ class ScopedStore:
             raise BridgeError("Message not available to recipient", 404)
         if claim_id is None:
             raise BridgeError("Public receipt requires claim_message and its claim_id", 409)
-        return self.store.acknowledge_claim(message_id, role, claim_id)
+        return directory.annotate(self.policy, self.store.acknowledge_claim(message_id, role, claim_id))
 
     def history(self, role, **kwargs):
         self.guard()
         if role != self.role:
             raise BridgeError("Agent identity mismatch", 403)
         if self.policy: kwargs["visibility"]=self.policy.visible_pairs(role)
-        return self.store.history(role, **kwargs)
+        return [directory.annotate(self.policy, row) for row in self.store.history(role, **kwargs)]
 
     def message_status(self, message_id, role):
         self.guard()
@@ -240,7 +249,10 @@ class ScopedStore:
         if self.policy:
             try: self.policy.check_row(row)
             except BridgeError: raise BridgeError("Bridge message not found",404) from None
-        return row
+            route = (row.get('conversation_id'), row['source'], row['recipient'])
+            if row['recipient'] == self.role and route in getattr(self.policy, 'return_route_additions', {}):
+                row = dict(row, return_route=self.store.return_routes.describe(self.policy, route))
+        return directory.annotate(self.policy, row)
 
     def claim_message(self, message_id, role, claim_id):
         self.guard()
@@ -249,4 +261,7 @@ class ScopedStore:
         row = self.message_status(message_id, role)
         if row["recipient"] != role:
             raise BridgeError("Bridge message not found", 404)
-        return self.store.claim_message(message_id, role, claim_id)
+        result = self.store.claim_message(message_id, role, claim_id)
+        if "message" in result:
+            result = {**result, "message": directory.annotate(self.policy, result["message"])}
+        return result

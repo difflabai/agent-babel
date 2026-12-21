@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -17,6 +18,8 @@ MAX_HOPS = 100
 MAX_CONFIGURED_HOPS = 100
 RATE_LIMIT = 30
 OWNER_RATE_LIMIT = 300
+MAX_RETAINED_MESSAGES = 100000
+THREAD_IDLE_SECONDS = 7 * 24 * 60 * 60
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}\Z")
 
 class BridgeError(Exception):
@@ -122,6 +125,10 @@ class Store:
         if "gone" not in {row[1] for row in self.db.execute("PRAGMA table_info(subscriptions)")}:
             self.db.execute("ALTER TABLE subscriptions ADD COLUMN gone INTEGER NOT NULL DEFAULT 0")
         self.db.execute("CREATE INDEX IF NOT EXISTS owner_rate ON messages(source_owner,created)")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS reply_evidence ON messages(source, recipient, conversation_id)
+            WHERE provenance='mcp' AND status IN ('queued','acknowledged')""")
+        from .retirement import initialize
+        initialize(self.db)
         self.db.execute("PRAGMA user_version=4")
         self.db.commit()
         if str(self.path) != ":memory:":
@@ -161,9 +168,16 @@ class Store:
 
     @staticmethod
     def visible_sql(visibility):
-        if visibility is None: return "",[]
-        if not visibility: return " AND 0",[]
-        return " AND ("+" OR ".join("(conversation_id IS ? AND source=? AND recipient=?)" for _ in visibility)+")",[v for route in visibility for v in route]
+        if visibility is None:
+            return "", []
+        if not visibility:
+            return " AND 0", []
+        # A legacy route has a NULL conversation. An empty BLOB is distinct
+        # from every text ID and gives both sides an equality-comparable key.
+        values = ", ".join("(?, ?, ?)" for _ in visibility)
+        args = [item for cid, sender, recipient in visibility
+                for item in (b"" if cid is None else cid, sender, recipient)]
+        return f" AND (COALESCE(conversation_id, X''), source, recipient) IN (VALUES {values})", args
 
     def close(self):
         self.db.close()
@@ -229,6 +243,10 @@ class Store:
         with self.transaction():
             if policy:
                 policy.assert_route(conversation_id, source, recipient)
+            from .session_replies import is_reply_route
+            reply_only = policy and is_reply_route(policy, conversation_id, source, recipient)
+            if reply_only and not reply_to:
+                raise BridgeError("Auto-session return routes require reply_to an approved incoming message",403)
             existing = self.db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
             if existing:
                 existing = dict(existing)
@@ -237,17 +255,27 @@ class Store:
                 if expected != actual:
                     raise BridgeError("Message ID already belongs to different content", 409)
                 return {"message": existing, "duplicate": True}
-            if self.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] >= 10000:
-                raise BridgeError("Bridge message capacity reached; operator maintenance required", 507)
+            from .retirement import active_count, retire
+            if active_count(self.db) >= MAX_RETAINED_MESSAGES:
+                # Reclaim eligible threads even if the scheduled sweep was missed.
+                retire(self.db, time.time(), THREAD_IDLE_SECONDS)
+                if active_count(self.db) >= MAX_RETAINED_MESSAGES:
+                    raise BridgeError("Bridge active-message capacity reached; unresolved work requires operator review", 507)
             hops, root_id = 1, message_id
             if reply_to:
                 parent = self._row(reply_to)
+                if parent["retired_at"] is not None:
+                    raise BridgeError("Thread retired after inactivity; start a new thread without reply_to", 410)
                 if parent["status"] not in ("queued", "acknowledged"):
                     raise BridgeError("Replies require an approved parent message", 409)
                 if parent["conversation_id"] != conversation_id:
                     raise BridgeError("Replies cannot change conversation",403)
                 if parent["recipient"] != source or parent["source"] != recipient:
                     raise BridgeError("A reply must reverse the parent route", 409)
+                if reply_only:
+                    policy.check_row(parent)
+                    if parent["provenance"] != "mcp":
+                        raise BridgeError("Auto-session replies require an authenticated incoming message",403)
                 hops, root_id = parent["hops"] + 1, parent["root_id"]
             hop_limit = policy.hop_limit(conversation_id) if policy else MAX_HOPS
             if hops > hop_limit:
@@ -299,17 +327,23 @@ class Store:
                 self.db.execute("UPDATE outbox SET status='canceled',last_error='message_canceled' WHERE message_id=? AND status IN ('pending','leased')", (message_id,))
             return self._row(message_id)
 
-    def inbox(self, recipient, limit=25, visibility=None):
+    def inbox(self, recipient, limit=25, visibility=None, after=0, after_created=None):
         agent(recipient)
+        if type(after) is not int or not 0 <= after < 2**63:
+            raise BridgeError('Invalid inbox cursor')
+        if after_created is not None:
+            if type(after_created) not in (int, float) or not 0 <= after_created <= sys.float_info.max:
+                raise BridgeError('Invalid inbox activation cutoff')
+            after_created = float(after_created)
         if type(limit) is not int or not 1 <= limit <= 50:
             raise BridgeError("limit must be an integer from 1 to 50")
         with self.lock:
-            clause,args=self.visible_sql(visibility)
+            clause, args = self.visible_sql(visibility)
             return [dict(r) for r in self.db.execute(
-                "SELECT * FROM messages WHERE recipient=? AND status='queued'"
+                "SELECT * FROM messages WHERE recipient=? AND status='queued' AND seq>? AND (? IS NULL OR created>?)"
                 " AND NOT EXISTS (SELECT 1 FROM message_claims c WHERE c.message_id=messages.id"
                 " AND c.completed=0 AND c.expires>?)"+clause+" ORDER BY seq LIMIT ?",
-                [recipient,time.time(),*args,limit])]
+                [recipient, after, after_created, after_created, time.time(), *args, limit])]
 
     def history(self, role=None, limit=100, before=None, visibility=None):
         if role is not None:
@@ -388,6 +422,18 @@ class Store:
                 raise BridgeError("Bridge message not found", 404)
             return row
 
+    def retire_threads(self, dry_run=False):
+        from .retirement import retire
+        if type(dry_run) is not bool:
+            raise BridgeError("dry_run must be a boolean")
+        with self.transaction():
+            return retire(self.db, time.time(), THREAD_IDLE_SECONDS, dry_run=dry_run)
+
+    def retirement_usage(self):
+        from .retirement import usage
+        with self.lock:
+            return usage(self.db)
+
     def backup(self):
         if str(self.path) == ":memory:":
             raise BridgeError("Backup requires a persistent bridge database")
@@ -418,9 +464,12 @@ class Store:
         subscriptions = self.db.execute("SELECT id,kind FROM subscriptions WHERE role=? AND active=1 AND expires>?",
                                         (message["recipient"], time.time())).fetchall()
         for subscription in subscriptions:
-            packet = body if subscription["kind"] == "mcp" else canonical({
+            # Only Grok routine wakes use the compact envelope; MCP webhook
+            # and native email subscriptions both carry the canonical
+            # metadata-only event payload.
+            packet = canonical({
                 "message_id": message["id"], "event": "bridge.message_ready",
-                "to": message["recipient"], "from": message["source"]})
+                "to": message["recipient"], "from": message["source"]}) if subscription["kind"] == "grok" else body
             self.db.execute("""INSERT OR IGNORE INTO outbox
                 (subscription_id,message_id,event_id,body,next_attempt) VALUES(?,?,?,?,?)""",
                 (subscription["id"], message["id"], event_id, packet, time.time()))

@@ -113,6 +113,23 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(BridgeError): self.store.approve(row["id"])
         with self.assertRaises(BridgeError): self.store.acknowledge(row["id"], "grokbot")
 
+    def test_large_visibility_keeps_exact_route_triples_and_legacy_nulls(self):
+        legacy, named, hidden = (self.stage() for _ in range(3))
+        for row in (legacy, named, hidden):
+            self.store.approve(row['id'])
+        with self.store.transaction():
+            self.store.db.executemany('UPDATE messages SET conversation_id=? WHERE id=?',
+                                      [('named-route', named['id']), ('other-route', hidden['id'])])
+        routes = [('route-%04d' % i, 'ada', 'grokbot') for i in range(2048)]
+        routes.extend([('named-route', 'ada', 'grokbot'), ('other-route', 'grokbot', 'ada')])
+        for read in (self.store.inbox, self.store.history):
+            with self.subTest(reader=read.__name__):
+                self.assertEqual([r['id'] for r in read('grokbot', visibility=routes)], [named['id']])
+                with_legacy = routes + [(None, 'ada', 'grokbot')]
+                self.assertEqual({r['id'] for r in read('grokbot', visibility=with_legacy)},
+                                 {named['id'], legacy['id']})
+                self.assertEqual(read('grokbot', visibility=[]), [])
+
     def test_history_is_scoped_and_paginated(self):
         outgoing = self.stage()
         self.stage(source="grokbot", recipient="muse")
@@ -212,6 +229,25 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(json.loads(inbox["content"][0]["text"])["messages"][0]["id"], row["id"])
         self.assertTrue(self.call("acknowledge_message", {"message_id": row["id"]})["isError"])
         self.assertFalse(self.call("acknowledge_message", {"message_id": row["id"]}, "grokbot")["isError"])
+
+    def test_receive_messages_advertises_and_honors_native_inbox_cursors(self):
+        tools = self.rpc('tools/list')['result']['tools']
+        receive = next(tool for tool in tools if tool['name'] == 'receive_messages')
+        self.assertTrue({'after', 'after_created'} <= receive['inputSchema']['properties'].keys())
+        first, second = [self.store.stage('ada', 'grokbot', text)['message'] for text in ('first', 'second')]
+        for row in (first, second):
+            self.store.approve(row['id'])
+        # Use distinct, deterministic timestamps even on coarse system clocks.
+        with self.store.transaction():
+            self.store.db.executemany('UPDATE messages SET created=? WHERE id=?',
+                                      [(10, first['id']), (20, second['id'])])
+        for args in ({'limit': 50, 'after': first['seq']}, {'after_created': 10}):
+            result = self.call('receive_messages', args, role='grokbot')
+            self.assertFalse(result['isError'])
+            rows = json.loads(result['content'][0]['text'])['messages']
+            self.assertEqual([row['id'] for row in rows], [second['id']])
+        for args in ({'after': True}, {'after': -1}, {'after': 2**63}, {'after_created': 10**400}):
+            self.assertTrue(self.call('receive_messages', args, role='grokbot')['isError'])
 
     def test_invalid_jsonrpc_and_arguments(self):
         for request in ([], None, {"method": "ping"}, {"jsonrpc": "2.0", "method": 1},

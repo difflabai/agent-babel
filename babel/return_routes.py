@@ -224,6 +224,14 @@ class ReturnRoutes:
                 raise BridgeError('Explicit return-route decision changed', 403)
             self.usable(self.strip(policy), decision)
 
+    def describe(self, policy, route):
+        """Metadata for an already-authorized recipient row; no credential data."""
+        with self.store.lock:
+            self.assert_route(policy, route)
+            decision = self.latest(route)
+            return {k: decision[k] for k in ('operation_id', 'conversation', 'sender',
+                'recipient', 'owner', 'peer', 'native_id', 'generation', 'expires')}
+
 
 def add_parser(modes):
     parser = modes.add_parser('return-route', help='PRIVATE explicit reverse grant for an existing mailbox; never enrollment')
