@@ -28,7 +28,8 @@ from babel.native_receiver import Native, NativeUnavailable, NativeRejected
 COORDINATORS = {'bits255.dots.ada_20261002', 'bits255.grokbot.grok_20261002'}
 ROTATION = ('resume-token', 'resume-event.json', 'rotation-journal.json', 'token.pending')
 POLL_SECONDS = 20
-AUTH_RETRY_SECONDS = 300
+AUTH_RETRY_SECONDS = 20  # Doubles; a new session's enrollment takes seconds.
+MAX_AUTH_RETRY_SECONDS = 3600
 MAX_SUBMISSIONS = 8192
 # A validated entry (including its maximum-length ID) takes under 512 bytes
 # in our JSON encoding. The byte cap also bounds malformed input before parse.
@@ -101,6 +102,39 @@ def account(path):
     private(root, True)  # Never create an identity directory while discovering.
     helper = Helper(root, cfg['peer'])
     return path.parent, helper
+
+
+class AuthRetry:
+    """Back off a rejected credential; a rotated one is tried immediately."""
+    def __init__(self):
+        self.digest, self.until, self.delay = None, 0, 0
+
+    def check(self, digest):
+        if digest == self.digest and time.monotonic() < self.until:
+            raise InboxAuthorizationRejected('Waiting to retry inbox authorization')
+
+    def reject(self, digest):
+        self.delay = min(MAX_AUTH_RETRY_SECONDS, self.delay * 2) if digest == self.digest else AUTH_RETRY_SECONDS
+        self.digest, self.until = digest, time.monotonic() + self.delay
+
+
+def finish_rotation(helper, client, sid, retry):
+    """Commit a resume the operator accepted, so its queued mail can be read."""
+    ctx = {'client': client, 'native_id': sid}
+    path = helper.root / (client + '-auto_' + local_key(helper.peer, ctx))
+    candidate = path / 'resume-token'
+    if not candidate.exists():
+        return
+    private(candidate)
+    digest = hashlib.sha256(candidate.read_text().strip().encode()).hexdigest()
+    retry.check(digest)
+    try:
+        helper.commit_accepted_resume(path, ctx)
+    except HTTPError as error:
+        if error.code not in (401, 403):
+            raise
+        retry.reject(digest)
+        raise InboxAuthorizationRejected('Resumed credential unavailable') from None
 
 
 class Mailbox:
@@ -394,6 +428,8 @@ class Receiver:
         self.futures, self.due, self.statuses = {}, {}, {}
 
     def deliver(self, sid):
+        retry = self.rejected_inboxes.setdefault(sid, AuthRetry())
+        finish_rotation(self.helper, self.client, sid, retry)
         box = Mailbox(self.root, self.helper, sid, client=self.client)
         with ExitStack() as stack:
             stack.enter_context(locked(box.path / 'account-wake.lock'))
@@ -405,15 +441,14 @@ class Receiver:
             delivery = Delivery(box, native)
             # Each loaded session has at most one in-flight delivery. A genuine
             # credential rotation can resume polling at the normal cadence.
-            rejected = self.rejected_inboxes.get(sid)
-            if rejected and rejected[0] == box.digest and time.monotonic() < rejected[1]:
-                raise InboxAuthorizationRejected('Waiting to retry inbox authorization')
-            self.rejected_inboxes.pop(sid, None)
+            retry.check(box.digest)
             try:
-                return delivery.step()
+                submitted = delivery.step()
             except InboxAuthorizationRejected:
-                self.rejected_inboxes[sid] = (box.digest, time.monotonic() + AUTH_RETRY_SECONDS)
+                retry.reject(box.digest)
                 raise
+            self.rejected_inboxes.pop(sid, None)
+            return submitted
 
     def tick(self):
         # Retry existing native evidence even while a new mailbox awaits auth.

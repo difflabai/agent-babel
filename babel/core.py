@@ -19,6 +19,7 @@ MAX_CONFIGURED_HOPS = 100
 RATE_LIMIT = 30
 OWNER_RATE_LIMIT = 300
 MAX_RETAINED_MESSAGES = 100000
+THREAD_IDLE_SECONDS = 7 * 24 * 60 * 60
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}\Z")
 
 class BridgeError(Exception):
@@ -59,7 +60,11 @@ class Store:
     def __init__(self, path=None):
         self.path = path if path is not None else default_database()
         self.lock = threading.RLock()
+        self.approval_condition = threading.Condition()
+        self.approval_generation = 0
+        self._approval_pending = False
         self.policy_provider=None
+        self.sessions=None
         self.db = sqlite3.connect(str(self.path), timeout=5, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -122,10 +127,32 @@ class Store:
         self.db.execute("CREATE INDEX IF NOT EXISTS owner_rate ON messages(source_owner,created)")
         self.db.execute("""CREATE INDEX IF NOT EXISTS reply_evidence ON messages(source, recipient, conversation_id)
             WHERE provenance='mcp' AND status IN ('queued','acknowledged')""")
+        from .retirement import initialize
+        initialize(self.db)
         self.db.execute("PRAGMA user_version=4")
         self.db.commit()
         if str(self.path) != ":memory:":
             os.chmod(self.path, 0o600)
+        from .return_routes import ReturnRoutes
+        self.return_routes = ReturnRoutes(self)
+
+    def trusted_session_row(self, participant):
+        with self.lock:
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trusted_sessions'").fetchone():return None
+            row=self.db.execute('SELECT * FROM trusted_sessions WHERE participant=?',(participant,)).fetchone()
+            return dict(row) if row else None
+
+    def authorized_policy(self, policy):
+        policy = self.return_routes.strip(policy)
+        if self.sessions:
+            return self.return_routes.project(self.sessions.project(policy))
+        with self.lock:
+            exists=self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trusted_sessions'").fetchone()
+            any_leased=exists and self.db.execute('SELECT 1 FROM trusted_sessions LIMIT 1').fetchone()
+        if any_leased:
+            from .session_leases import suspended_policy
+            policy = suspended_policy(self,policy)
+        return self.return_routes.project(policy)
 
     def sync_policy(self, policy):
         from .registry import synchronize
@@ -159,12 +186,28 @@ class Store:
     def transaction(self):
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
+            self._approval_pending = False
             try:
                 yield
                 self.db.commit()
             except Exception:
                 self.db.rollback()
                 raise
+            else:
+                if self._approval_pending:
+                    self.signal_approval()
+            finally:
+                self._approval_pending = False
+
+    def signal_approval(self):
+        # Signal only after commit; the signal contains no message or credential.
+        # A disconnected gateway recovers queued approvals from durable storage.
+        with self.approval_condition:
+            self.approval_generation += 1
+            self.approval_condition.notify_all()
+        if str(self.path) != ":memory:":
+            from .channel_events import notify_gateway
+            notify_gateway(self.path)
 
     def _row(self, message_id):
         row = self.db.execute("SELECT * FROM messages WHERE id=?", (identifier(message_id),)).fetchone()
@@ -175,6 +218,8 @@ class Store:
     def _event(self, message_id, action, actor):
         self.db.execute("INSERT INTO events(message_id, action, actor, created) VALUES(?,?,?,?)",
                         (message_id, action, actor, time.time()))
+        if action == "approved":
+            self._approval_pending = True
 
     def stage(self, source, recipient, text, message_id=None, reply_to=None, provenance="manual", conversation_id=None, policy=None):
         agent(source); agent(recipient)
@@ -184,6 +229,8 @@ class Store:
             raise BridgeError("Message must contain text and be at most 16 KiB in UTF-8")
         if provenance not in ("manual", "mcp"):
             raise BridgeError("Unsupported provenance")
+        if self.trusted_session_row(source) and message_id is None:
+            raise BridgeError("Leased session reports require a stable message_id for retries",409)
         message_id = identifier(message_id) if message_id is not None else str(uuid.uuid4())
         if reply_to is not None:
             identifier(reply_to)
@@ -208,11 +255,17 @@ class Store:
                 if expected != actual:
                     raise BridgeError("Message ID already belongs to different content", 409)
                 return {"message": existing, "duplicate": True}
-            if self.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] >= MAX_RETAINED_MESSAGES:
-                raise BridgeError("Bridge message capacity reached; operator maintenance required", 507)
+            from .retirement import active_count, retire
+            if active_count(self.db) >= MAX_RETAINED_MESSAGES:
+                # Reclaim eligible threads even if the scheduled sweep was missed.
+                retire(self.db, time.time(), THREAD_IDLE_SECONDS)
+                if active_count(self.db) >= MAX_RETAINED_MESSAGES:
+                    raise BridgeError("Bridge active-message capacity reached; unresolved work requires operator review", 507)
             hops, root_id = 1, message_id
             if reply_to:
                 parent = self._row(reply_to)
+                if parent["retired_at"] is not None:
+                    raise BridgeError("Thread retired after inactivity; start a new thread without reply_to", 410)
                 if parent["status"] not in ("queued", "acknowledged"):
                     raise BridgeError("Replies require an approved parent message", 409)
                 if parent["conversation_id"] != conversation_id:
@@ -241,6 +294,8 @@ class Store:
                 VALUES(?,?,?,?,?,?,?,'draft',?,?)""",
                 (message_id, source, recipient, text, reply_to, root_id, hops, provenance, now))
             self.db.execute("UPDATE messages SET conversation_id=?,source_owner=?,recipient_owner=? WHERE id=?",(conversation_id,source_owner,recipient_owner,message_id))
+            if self.sessions and provenance == "mcp":
+                self.sessions.report_activity(source, message_id, text)
             self._event(message_id, "staged", provenance + ":" + source)
             if policy and policy.auto_approves(conversation_id,source,recipient):
                 self.db.execute("UPDATE messages SET status='queued',approved=? WHERE id=?",(now,message_id))
@@ -367,6 +422,18 @@ class Store:
                 raise BridgeError("Bridge message not found", 404)
             return row
 
+    def retire_threads(self, dry_run=False):
+        from .retirement import retire
+        if type(dry_run) is not bool:
+            raise BridgeError("dry_run must be a boolean")
+        with self.transaction():
+            return retire(self.db, time.time(), THREAD_IDLE_SECONDS, dry_run=dry_run)
+
+    def retirement_usage(self):
+        from .retirement import usage
+        with self.lock:
+            return usage(self.db)
+
     def backup(self):
         if str(self.path) == ":memory:":
             raise BridgeError("Backup requires a persistent bridge database")
@@ -397,9 +464,12 @@ class Store:
         subscriptions = self.db.execute("SELECT id,kind FROM subscriptions WHERE role=? AND active=1 AND expires>?",
                                         (message["recipient"], time.time())).fetchall()
         for subscription in subscriptions:
-            packet = body if subscription["kind"] == "mcp" else canonical({
+            # Only Grok routine wakes use the compact envelope; MCP webhook
+            # and native email subscriptions both carry the canonical
+            # metadata-only event payload.
+            packet = canonical({
                 "message_id": message["id"], "event": "bridge.message_ready",
-                "to": message["recipient"], "from": message["source"]})
+                "to": message["recipient"], "from": message["source"]}) if subscription["kind"] == "grok" else body
             self.db.execute("""INSERT OR IGNORE INTO outbox
                 (subscription_id,message_id,event_id,body,next_attempt) VALUES(?,?,?,?,?)""",
                 (subscription["id"], message["id"], event_id, packet, time.time()))

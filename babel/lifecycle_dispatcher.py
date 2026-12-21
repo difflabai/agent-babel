@@ -48,7 +48,7 @@ class Dispatcher:
 
     def flush(self, db, path, ctx):
         spool=self.helper.root/(ctx['client']+'-auto_'+local_key(self.helper.peer,ctx))
-        if not spool.exists():spool.mkdir(mode=0o700)
+        if not spool.exists():spool.mkdir(mode=0o700,parents=True)
         private(spool,True)
         folder = spool/'lifecycle-events'
         if not folder.exists(): folder.mkdir(mode=0o700)
@@ -132,7 +132,7 @@ class Dispatcher:
         # Optional reviewed mapping is shared with helper tool calls. No mapping
         # means a distinct new context; no other account/instance is auto-adopted.
         bind_reviewed(self.helper,self.helper.root.parent,ctx)
-        path = self.helper.path(ctx)
+        path = self.helper.path(ctx, create=True)
         fd = os.open(path/'lifecycle.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
         try:
             fcntl.flock(fd,fcntl.LOCK_EX)

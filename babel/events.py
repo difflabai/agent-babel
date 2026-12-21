@@ -8,7 +8,7 @@ import secrets
 import time
 from urllib.parse import urlsplit
 from .core import AGENTS, BridgeError, fields, MAX_HOPS
-from .wake import CallbackError, WebhookTransport, key_bytes, signed_headers, GrokWebhookAdapter
+from .wake import CallbackError, EmailTransport, WebhookTransport, key_bytes, signed_headers, GrokWebhookAdapter
 
 EVENT_NAME = "babel.message.approved"
 DEFAULT_TTL_MS = 3600000
@@ -39,11 +39,52 @@ class EventError(Exception):
         self.code, self.message, self.data = code, message, data
 
 class EventService:
-    def __init__(self, store, policy, config, transport=None):
-        self.store, self.policy, self.config = store, policy, config
+    def __init__(self, store, policy, config, transport=None, email_transport=None):
+        self.store, self.policy, self.config = store, store.authorized_policy(policy), config
         self.transport = transport or WebhookTransport(config)
-        self.store.sync_policy(policy)
+        self.email_transport = email_transport or EmailTransport(config)
+        self.store.sync_policy(self.policy)
         self.sync_grok()
+        self.sync_email()
+
+    def sync_email(self):
+        """Materialize per-participant email notifications as subscriptions.
+
+        Email subscriptions (kind='email', url = the notification address)
+        live in the same durable outbox as webhook and Grok wakes, so they
+        inherit its leases, 8-attempt backoff and cancel-on-acknowledge
+        semantics with no parallel delivery machinery. Sync runs on every
+        EventService construction, which is how wake.json hot-reloads.
+        """
+        configured = getattr(self.config, "notify_email", None) or {}
+        if not getattr(self.config, "enabled", False):
+            configured = {}
+        active = {}
+        for role, address in configured.items():
+            try: self.policy.assert_active(role)
+            except BridgeError: continue
+            if role not in self.policy.agents: continue
+            sid = "email_" + hashlib.sha256((role + ":" + address).encode()).hexdigest()
+            active[sid] = (role, address, self.policy.agents[role][0])
+        with self.store.transaction():
+            for previous in self.store.db.execute("SELECT id FROM subscriptions WHERE kind='email' AND active=1").fetchall():
+                if previous["id"] not in active:
+                    self.store.db.execute("UPDATE subscriptions SET active=0,secret='' WHERE id=?", (previous["id"],))
+                    self.store.db.execute("UPDATE outbox SET status='canceled',last_error='access_revoked' WHERE subscription_id=? AND status IN ('pending','leased')", (previous["id"],))
+            for sid, (role, address, fingerprint) in active.items():
+                old = self.store.db.execute("SELECT * FROM subscriptions WHERE id=?", (sid,)).fetchone()
+                if old and old["gone"]: continue
+                if old and old["active"] and old["auth_digest"] == fingerprint and old["expires"] > time.time() + 3600: continue
+                if not old and self.store.db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0] >= 100:
+                    raise BridgeError("Subscription storage capacity reached")
+                expires = time.time() + 86400
+                if getattr(self.policy, "multi_owner", False) and self.policy.participants[role]["expires"] is not None:
+                    expires = min(expires, self.policy.participants[role]["expires"])
+                self.store.db.execute("""INSERT INTO subscriptions
+                    (id,role,url,secret,auth_digest,expires,verified_until,active,created,kind)
+                    VALUES(?,?,?,'',?,?,0,1,?,'email') ON CONFLICT(id) DO UPDATE SET
+                    auth_digest=excluded.auth_digest,expires=excluded.expires,active=1""",
+                    (sid, role, address, fingerprint, expires, time.time()))
 
     def sync_grok(self):
         routines=dict(self.config.grok_routines)
@@ -192,7 +233,7 @@ class EventService:
         policy=self.policy
         if getattr(policy,"source_file",None):
             from .auth import Policy
-            policy=Policy.load(policy.source_file)
+            policy=self.store.authorized_policy(Policy.load(policy.source_file))
             self.store.sync_policy(policy)
             if policy.agents.get(role,(None,))[0]!=self.policy.agents.get(role,(None,))[0]:
                 raise BridgeError("Participant authorization changed",403)
@@ -200,6 +241,10 @@ class EventService:
         if row is not None: policy.check_row(row)
 
     def claim(self, now=None):
+        if self.store.sessions:
+            try:self.store.sessions.cleanup()
+            except BridgeError as exc:
+                if exc.status!=503:raise
         now = time.time() if now is None else now
         with self.store.transaction():
             self.store.db.execute("UPDATE outbox SET status='dead',last_error='attempt_limit' WHERE status='leased' AND lease_until<=? AND attempts>=?", (now, MAX_ATTEMPTS))
@@ -251,22 +296,48 @@ class EventService:
         else:
             try:
                 self.reauthorize(s["role"],message)
-                self.config.destination(s["role"], s["url"])
-                if s["kind"] == "grok":
+                if s["kind"] == "email":
+                    # Email is not a callback URL: never run it through the
+                    # HTTPS destination allowlist. The live config mapping
+                    # is the allowlist; a stale subscription row is revoked.
+                    configured = (getattr(self.config, "notify_email", None) or {}).get(s["role"])
+                    if not getattr(self.config, "enabled", False) or configured != s["url"]:
+                        raise BridgeError("Email wake access revoked", 403)
+                    status, accepted = self.send_email(s, row)
+                elif s["kind"] == "grok":
+                    self.config.destination(s["role"], s["url"])
                     routine=self.config.grok_for(s["role"])
                     if not routine["enabled"] or routine["url"] != s["url"]:
                         raise BridgeError("Grok wake access revoked", 403)
                     status, _ = GrokWebhookAdapter(self.config, self.transport,s["role"]).send(row["body"].encode("utf-8"))
                     accepted = status == 200
                 else:
+                    self.config.destination(s["role"], s["url"])
                     status, accepted = self.send_mcp(s, row)
                 if not accepted:
-                    error = "http_5xx" if status >= 500 else "explicit_rejection"
-                    terminal = status not in (408, 429) and status < 500
+                    if s["kind"] == "email":
+                        # SMTP 4xx is transient and 5xx is a definitive
+                        # rejection; both ride the outbox backoff until the
+                        # attempt limit, like webhook 5xx responses.
+                        error = "smtp_5xx" if status and status >= 500 else "smtp_4xx"
+                        terminal = False
+                    else:
+                        error = "http_5xx" if status >= 500 else "explicit_rejection_" + str(status)
+                        terminal = status not in (408, 429) and status < 500
             except CallbackError as exc:
                 error = "uncertain_timeout" if exc.reason == "timeout" else exc.reason
                 terminal = error in ("challenge_failed", "http_4xx")
-            except BridgeError:
+            except BridgeError as exc:
+                sessions=self.store.sessions
+                idle=any(sessions.row(pid) and (sessions.row(pid)["state"]=="idle_expired" or sessions.row(pid)["deadline"]<=sessions.clock())
+                         for pid in (message["source"],message["recipient"])) if sessions else False
+                leased=any(self.store.trusted_session_row(pid) for pid in (message['source'],message['recipient']))
+                clock_blocked=exc.status==503 and leased
+                lifecycle_disabled=not sessions and leased
+                if idle or clock_blocked or lifecycle_disabled:
+                    with self.store.transaction():
+                        self.store.db.execute("UPDATE outbox SET status='parked',last_error='idle_expired',lease_token=NULL,lease_until=NULL WHERE seq=? AND lease_token=?",(row["seq"],row["lease_token"]))
+                    return True
                 error, terminal = "access_revoked", True
             except Exception:
                 error = "transport_error"
@@ -276,6 +347,10 @@ class EventService:
                 if latest is None or dict(latest) != s:
                     # A renewal during network I/O supersedes the old response.
                     status, terminal, error = None, False, "subscription_changed"
+            if error and status is not None:
+                # The status alone separates a revoked key (401/403) from a
+                # deleted destination (404). Never log URLs, keys or bodies.
+                LOG.warning("Wake rejected: participant=%s kind=%s status=%s attempt=%s", s["role"], s["kind"], status, row["attempts"])
             state = "accepted" if accepted else ("dead" if terminal or row["attempts"] >= MAX_ATTEMPTS else "pending")
             delay = min(900, 5 * 2 ** (row["attempts"]-1))
             updated = self.store.db.execute("""UPDATE outbox SET status=?,next_attempt=?,last_error=?,lease_token=NULL,lease_until=NULL
@@ -286,9 +361,40 @@ class EventService:
                 self.store.db.execute("UPDATE outbox SET status='canceled',last_error='subscription_gone' WHERE subscription_id=? AND status IN ('pending','leased')", (s["id"],))
         return True
 
+    def requeue_rejected(self, role):
+        """Operator recovery after repairing a rejected wake destination.
+
+        Only unread messages are retried, on the role's current subscription of
+        the same kind: a replaced URL has a new subscription. The outbox row is
+        reused, so its event ID and deduplication stay unchanged.
+        """
+        self.policy.assert_active(role)
+        now, count = time.time(), 0
+        with self.store.transaction():
+            current = {row["kind"]: row["id"] for row in self.store.db.execute(
+                "SELECT id,kind FROM subscriptions WHERE role=? AND active=1 AND expires>? ORDER BY created", (role, now)).fetchall()}
+            for kind, sid in current.items():
+                rows = self.store.db.execute("""SELECT o.seq,o.message_id FROM outbox o
+                    JOIN subscriptions s ON s.id=o.subscription_id JOIN messages m ON m.id=o.message_id
+                    WHERE o.status='dead' AND s.role=? AND s.kind=? AND (s.id=? OR s.active=0)
+                    AND m.status='queued' AND m.recipient=? ORDER BY o.seq DESC""", (role, kind, sid, role)).fetchall()
+                for row in rows:
+                    if self.store.db.execute("SELECT 1 FROM outbox WHERE subscription_id=? AND message_id=? AND seq!=?",
+                                             (sid, row["message_id"], row["seq"])).fetchone():
+                        continue  # The current subscription already has this wake.
+                    self.store.db.execute("""UPDATE outbox SET subscription_id=?,status='pending',attempts=0,next_attempt=?,
+                        last_error='operator_requeued',lease_token=NULL,lease_until=NULL WHERE seq=?""", (sid, now, row["seq"]))
+                    count += 1
+        return count
+
     def send_mcp(self, s, row):
         old = s["old_secret"] if s["rotate_until"] and s["rotate_until"] > time.time() else None
         body = row["body"].encode("utf-8")
         headers = signed_headers(s["secret"], row["event_id"], body, s["id"], old)
         status, _ = self.transport.post(s["role"], s["url"], body, headers)
         return status, 200 <= status < 300
+
+    def send_email(self, s, row):
+        # The subscription url holds the configured notification address;
+        # the body is the canonical metadata-only event payload.
+        return self.email_transport.send(s["role"], s["url"], row["body"].encode("utf-8"))

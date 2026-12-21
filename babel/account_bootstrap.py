@@ -13,7 +13,7 @@ from .core import BridgeError, fields
 
 UUID = re.compile(r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\Z')
 # Identical trusted-account and resume validation used by the installed client.
-PEERS = frozenset(('mikkel@pop-os', 'work@pop-os'))
+PEERS = frozenset(('mikkel@pop-os', 'work@pop-os', 'ntc@laptop'))
 OPENCODE_SESSION = re.compile(r'ses_[A-Za-z0-9]{8,124}\Z')
 OPENCODE_MESSAGE = re.compile(r'msg_[A-Za-z0-9]{8,124}\Z')
 NATIVE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_:-]{7,127}\Z')

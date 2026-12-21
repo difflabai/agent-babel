@@ -4,6 +4,7 @@ The account launcher adds the native preview opt-in, never permission flags.
 Its private temporary handshake is not an enrollment or session registry.
 """
 import argparse
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -16,8 +17,8 @@ import time
 
 from account_session_helper import private
 from babel.account_bootstrap import UUID
-from babel.account_wake import (Delivery, Deferred, Mailbox, Quarantined, account,
-                                locked, read_json, write_json, POLL_SECONDS)
+from babel.account_wake import (AuthRetry, Delivery, Deferred, InboxAuthorizationRejected, Mailbox,
+                                Quarantined, account, finish_rotation, locked, read_json, write_json, POLL_SECONDS)
 from babel.core import BridgeError
 from babel.lifecycle_dispatcher import invocation_context
 
@@ -94,6 +95,7 @@ class Channel:
         self.stop = threading.Event()
         self.thread = None
         self.initialized = self.ready = False
+        self.retry = AuthRetry()
 
     def binding(self):
         item = read_json(self.runtime_path / 'binding.json', 4096)
@@ -127,11 +129,19 @@ class Channel:
         sid = self.binding()
         from babel.account_enrollment import ensure_enrollment
         ensure_enrollment(self.account_file)
+        finish_rotation(self.helper, 'claude', sid, self.retry)
         box = Mailbox(self.root, self.helper, sid, client='claude')
+        self.retry.check(box.digest)
         with locked(box.path / 'account-wake.lock'):
             # Native channels do not ACK transport delivery. Deduplicate within
             # this launch only; restarting replays still-unacknowledged messages.
-            return Delivery(box, self, state_path=self.runtime_path / (sid + '.json')).step()
+            try:
+                submitted = Delivery(box, self, state_path=self.runtime_path / (sid + '.json')).step()
+            except InboxAuthorizationRejected:
+                self.retry.reject(box.digest)
+                raise
+            self.retry = AuthRetry()
+            return submitted
 
     def pump(self):
         last = None
@@ -143,7 +153,7 @@ class Channel:
                 state = 'waiting for actual SessionStart or enrolled mailbox'
             except Quarantined:
                 state = 'delivery uncertain; retain ledger for reconciliation'
-            except (BridgeError, OSError, ValueError, KeyError):
+            except (BridgeError, HTTPException, OSError, ValueError, KeyError):
                 state = 'unavailable; messages remain queued'
             if state != last:
                 self.diagnostic('Babel Claude channel: ' + state + '.')

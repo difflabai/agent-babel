@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from .core import AGENTS, BridgeError, fields, MAX_HOPS
 from .session_replies import is_reply_route, reply_routes
 from . import directory
+from .capacity import MAX_PROJECTED_PARTICIPANTS
 
 TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
@@ -89,6 +90,8 @@ class Policy:
         return role
 
     def assert_active(self, role):
+        if getattr(self, "session_leases", None):
+            self.session_leases.assert_active(role, self.session_generations.get(role))
         if role not in self.agents: raise BridgeError("Participant access is unavailable",403)
         if self.multi_owner:
             entry=self.participants[role]; now=time.time()
@@ -104,6 +107,8 @@ class Policy:
         if self.multi_owner:
             if (conversation,source,recipient) not in self.routes and not is_reply_route(self, conversation, source, recipient):
                 raise BridgeError("Conversation route is not permitted",403)
+            if (conversation,source,recipient) in getattr(self, 'return_route_additions', {}):
+                self.return_route_guard.assert_route(self, (conversation,source,recipient))
         elif conversation is not None or recipient not in self.agents[source][1]:
             raise BridgeError("Agent route is not permitted",403)
 
@@ -149,7 +154,7 @@ class Policy:
         with self.lock:
             for key in list(self.requests):
                 if not self.requests[key] or self.requests[key][-1]<=now-60: self.requests.pop(key,None)
-            if role not in self.requests and len(self.requests)>=128:
+            if role not in self.requests and len(self.requests)>=MAX_PROJECTED_PARTICIPANTS:
                 raise BridgeError("Request budget capacity reached",429)
             entries = [t for t in self.requests.get(role, ()) if t > now - 60]
             if len(entries) >= 120:
@@ -161,18 +166,24 @@ class ScopedStore:
     """Defense in depth: only authenticated role and permitted outgoing routes."""
     def __init__(self, store, role, recipients, policy=None):
         self.store, self.role, self.recipients = store, role, recipients
-        self.policy=policy
-        if policy: store.sync_policy(policy)
+        self.policy=store.authorized_policy(policy) if policy else None
+        self.authorization_digest=self.policy.agents.get(role,(None,))[0] if self.policy else None
+        if self.policy: store.sync_policy(self.policy)
 
     def guard(self):
         if not self.policy: return
         if getattr(self.policy,"source_file",None):
-            latest=Policy.load(self.policy.source_file)
+            latest=self.store.authorized_policy(Policy.load(self.policy.source_file))
             self.store.sync_policy(latest)
-            if latest.agents.get(self.role,(None,))[0]!=self.policy.agents.get(self.role,(None,))[0]:
+            if latest.agents.get(self.role,(None,))[0]!=self.authorization_digest:
                 raise BridgeError("Participant authorization changed",403)
             self.policy=latest
-        else: self.store.sync_policy(self.policy)
+        else:
+            latest=self.store.authorized_policy(self.policy)
+            self.store.sync_policy(latest)
+            if latest.agents.get(self.role,(None,))[0]!=self.authorization_digest:
+                raise BridgeError("Participant authorization changed",403)
+            self.policy=latest
         self.policy.assert_active(self.role)
 
     def stage(self, source, recipient, **kwargs):
@@ -239,6 +250,9 @@ class ScopedStore:
         if self.policy:
             try: self.policy.check_row(row)
             except BridgeError: raise BridgeError("Bridge message not found",404) from None
+            route = (row.get('conversation_id'), row['source'], row['recipient'])
+            if row['recipient'] == self.role and route in getattr(self.policy, 'return_route_additions', {}):
+                row = dict(row, return_route=self.store.return_routes.describe(self.policy, route))
         return directory.annotate(self.policy, row)
 
     def claim_message(self, message_id, role, claim_id):

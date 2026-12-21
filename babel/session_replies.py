@@ -46,6 +46,12 @@ def reply_routes(policy, *, role=None):
                     or set(conversation['participants']) != {pid, EMBER}
                     or (cid, pid, EMBER) not in policy.routes):
                 continue
+            # Existing audited decisions own this route, including withdrawals,
+            # expired grants and superseded credential generations. Never replace
+            # those operator decisions with an inferred return capability.
+            guard = getattr(policy, 'return_route_guard', None)
+            if guard is not None and guard.latest((cid, EMBER, pid)) is not None:
+                continue
             try:
                 policy.assert_active(pid)
                 leases.assert_active(pid, generations[pid])

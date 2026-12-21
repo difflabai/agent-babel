@@ -362,6 +362,10 @@ class Drainer:
                 self.counts['invalid'] += 1
                 continue
             candidates, bootstrap_pending, bootstrap_accepted, complete, count = [], None, False, True, 0
+            newest_resume = None
+            def order(item):
+                request = item['request']
+                return (request['observed_at'], {'bootstrap': 0, 'resume': 1, 'turn': 2}[request['kind']], request['event_id'])
             for entry in os.scandir(spool):
                 if not entry.name.endswith('.json'):
                     continue
@@ -395,9 +399,9 @@ class Drainer:
                     item = {'folder': name, 'path': path, 'request': request, 'fingerprint': fp,
                             'retry_at': row[3] if row else 0, 'attempts': row[2] if row else 0}
                     candidates.append(item)
-                    candidates.sort(key=lambda x: (x['request']['observed_at'],
-                                                   {'bootstrap': 0, 'resume': 1, 'turn': 2}[x['request']['kind']],
-                                                   x['request']['event_id']))
+                    if request['kind'] == 'resume' and (newest_resume is None or order(item) > order(newest_resume)):
+                        newest_resume = item
+                    candidates.sort(key=order)
                     del candidates[BATCH:]
                     if request['kind'] == 'bootstrap':
                         bootstrap_pending = item
@@ -407,6 +411,14 @@ class Drainer:
             if not complete:
                 self.counts['invalid'] += 1
                 continue
+            if newest_resume is not None:
+                # Events go out in order, but a resume replaces the credential
+                # and activity of everything before it. An older event already
+                # tried without success may name a credential the server never
+                # saw; it must not hold the resume back until it ages out.
+                candidates = [item for item in candidates if not item['attempts'] or order(item) >= order(newest_resume)]
+                if newest_resume not in candidates and len(candidates) < BATCH:
+                    candidates.append(newest_resume)
             if bootstrap_pending is not None:
                 candidates = [bootstrap_pending] + [item for item in candidates if item is not bootstrap_pending]
             elif not bootstrap_accepted:
