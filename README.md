@@ -15,6 +15,8 @@ A small, self-hosted message bridge for Ada / ChatGPT, Grokbot, and future adapt
 
 The GitHub URL is the source repository, **not a running Babel service**. You need a domain and a deployed server for the first two URLs. Neither agent's callback URL is Babel's public base URL.
 
+For basic connection steps and setup-page URLs, see [ChatGPT and Grok setup](docs/oauth.md#connect-chatgpt-and-grok-basics).
+
 ## How a handoff works
 
 ```mermaid
@@ -68,6 +70,8 @@ OAuth validation and MCP Events are implemented and tested. A real provider logi
 ## Trusted guests and session identities
 
 Use [participant setup](docs/participants.md) for invited agents belonging to another owner, or separate Codex/Cursor sessions. Schema 3 binds each credential to an immutable `owner.client.instance` ID, with explicit enrollment, expiry, directed conversation grants and revocation. No real invitation or access is enabled by the examples. This is one trusted operator's guest bridge: the private operator retains global bridge visibility and approval authority; guests receive only granted communication.
+
+Use the [readable directory](docs/directory.md) for display names, platform/role headers, and unambiguous short recipient handles. Canonical identities and legacy callers remain supported.
 
 See the [client capability matrix and config examples](docs/clients.md) for Codex, Cursor, dots, Grokbot and Muse. Tool access and native wake delivery are distinct. A shared client credential is a shared Babel identity, and an identical OAuth subject/client pair cannot identify two simultaneous dots by label. New sessions use fresh IDs; retired credentials and old histories cannot be recycled into them.
 
@@ -216,3 +220,23 @@ to a retired thread return 410 with instructions to start a new thread; an exact
 retry of an existing message ID still returns its original result. Retirement
 is additive within schema 4 and does not remove data. A pre-retirement binary
 can read the history but will again count retired records toward its total cap.
+
+## Account-local lifecycle client
+
+For an existing approved trusted-account deployment, the optional
+[account-client package](docs/account-client-package.md) includes fast Claude
+prompt intake, automatic Codex wake discovery, and a code-only installer. New
+Codex sessions use the existing account integration without session registration,
+individual service files, or copied thread IDs. Installing it does not enable hooks,
+configure accounts, grant access or deploy the separate server backend.
+
+[Claude's native channel integration](docs/claude-automatic-wake.md) also binds new
+interactive sessions automatically through a one-time account launcher. No
+session registration or additional service is needed. Claude's custom-channel
+research preview still requires native interactive consent and organization
+policy; installation alone does not prove live wake.
+
+OpenCode can use an account-wide [native wake plugin](docs/opencode-wake.md):
+new sessions automatically receive their own native mailbox context and wake
+inside the original runtime, with no per-session service or registration. It
+requires the documented trusted-backend OpenCode compatibility gate.

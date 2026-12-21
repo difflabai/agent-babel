@@ -6,7 +6,8 @@ Prompt text is inspected transiently to exclude maintenance; never persisted.
 import hashlib
 import json
 import re
-from .account_bootstrap import UUID
+from .account_bootstrap import UUID, OPENCODE_SESSION, OPENCODE_MESSAGE
+from .prompt_intake import meaningful_prompt
 from .core import BridgeError
 
 
@@ -14,20 +15,34 @@ def event_key(*parts):
     return 'native:' + hashlib.sha256(json.dumps(parts, separators=(',', ':')).encode()).hexdigest()
 
 
-def meaningful_prompt(text):
-    if not isinstance(text, str) or not text.strip():
-        return False
-    text = text.strip().lower()
-    if text.startswith(('babel mailbox notification', 'babel channel notification')):
-        return False
-    words = re.findall(r'[a-z]+', text)
-    return bool(words) and not all(w in {'ping','pong','heartbeat','keepalive','active','status','check','poll'} for w in words)
-
-
 def parse(client, data, *, env=None):
     env = env or {}
     if env.get('CLAUDE_CODE_REMOTE') == 'true':
         raise BridgeError('Hosted automatic lifecycle is unsupported', 403)
+    if (client != 'grokbot' and isinstance(data, dict) and 'hookEventName' in data and
+            'sessionId' in data and (env.get('GROK_SESSION_ID') or env.get('GROK_HOOK_EVENT'))):
+        # Grok imports global Claude/Cursor hooks by default. A compatibility
+        # callback is still Grok; never mint a different client's identity.
+        return None
+    if client == 'grokbot':
+        from .grok_lifecycle import parse as grok_parse
+        return grok_parse(data, env=env)
+    if client == 'opencode':
+        if not isinstance(data,dict): raise BridgeError('Invalid OpenCode event')
+        sid=data.get('session_id')
+        if not isinstance(sid,str) or not OPENCODE_SESSION.fullmatch(sid):
+            raise BridgeError('OpenCode native session ID is unavailable')
+        if data.get('parent_id'): return None
+        name=data.get('hook_event_name')
+        if name in ('session.created','session.observed'):
+            return {'client':client,'native_id':sid,'phase':'start','source':'startup'}
+        if name=='chat.message':
+            turn=data.get('message_id')
+            if not isinstance(turn,str) or not OPENCODE_MESSAGE.fullmatch(turn):
+                raise BridgeError('OpenCode native message ID is unavailable')
+            return {'client':client,'native_id':sid,'phase':'prompt','turn_id':turn,
+                    'meaningful':meaningful_prompt(data.get('prompt'))}
+        return None
     if client not in ('codex', 'claude') or not isinstance(data, dict):
         raise BridgeError('Native lifecycle adapter is unavailable')
     sid = data.get('session_id')

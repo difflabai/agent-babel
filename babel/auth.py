@@ -196,6 +196,7 @@ class ScopedStore:
             kwargs.get("conversation_id"), self.contacts(self.role), parent_row)
         if conversation is not None:
             kwargs["conversation_id"] = conversation
+        # Only a current trusted return capability may extend a captured scope.
         if recipient not in self.recipients and (not self.policy or
                 not is_reply_route(self.policy, kwargs.get("conversation_id"), source, recipient)):
             raise BridgeError("Agent route is not permitted", 403)
