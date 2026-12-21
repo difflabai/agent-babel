@@ -162,7 +162,7 @@ class DispatcherTests(unittest.TestCase):
             with self.assertRaises(BridgeError):apply(store,accounts(),base,'mikkel@pop-os',bad)
         finally:store.close()
     def test_exact_reviewed_legacy_binding_uses_old_token_and_spools_for_collector(self):
-        parent=self.helper.root.parent;root=parent/'instances';root.mkdir(mode=0o700)
+        parent=self.helper.root.parent;root=parent/'instances';root.mkdir(mode=0o700,parents=True)
         legacy=root/'codex-existing';legacy.mkdir(mode=0o700)
         save(legacy/'token',TOKENS[MANUAL]+'\n')
         save(legacy/'enrollment.json',json.dumps({'client':'codex','participant':MANUAL,'sha256':sha(TOKENS[MANUAL])}))

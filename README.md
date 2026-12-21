@@ -199,6 +199,16 @@ For the full OAuth-inclusive suite, use a project virtual environment (`python3 
 [CI](https://github.com/difflabai/agent-babel/actions) runs Python tests, JavaScript syntax, Compose validation and a nonroot Docker build check. See [verification evidence](docs/verification.md) and [integration notes](docs/integrations.md). Real TLS ingress, routine registration, an actual Ada subscription, provider setup, account permissions and live two-way completion remain deployment acceptance tests.
 
 
+### Rejected wakes
+
+A destination that answers with a permanent 4xx status has usually lost its key
+(401/403) or been deleted (404). The worker logs `Wake rejected` with only the
+participant, kind, status and attempt; the outbox row records
+`explicit_rejection_<status>`. The message stays unread in the inbox. After
+repairing the destination in `wake.json`, retry unread messages with
+`python -m babel requeue-wakes --participant ID`. Event IDs are unchanged, so
+receivers that deduplicate still do.
+
 ### Inactive thread retirement
 
 Run `python -m babel retire --dry-run` to preview, or `python -m babel retire`

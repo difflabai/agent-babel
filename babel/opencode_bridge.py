@@ -17,8 +17,8 @@ from urllib.error import HTTPError
 
 from account_session_helper import Helper, TOOLS, bind_reviewed, private
 from babel.account_bootstrap import context, local_key
-from babel.account_wake import (Delivery, Mailbox, Quarantined, fingerprint,
-                                locked, notice, read_json, write_json)
+from babel.account_wake import (AuthRetry, Delivery, Mailbox, Quarantined, fingerprint,
+                                finish_rotation, locked, notice, read_json, write_json)
 from babel.core import BridgeError, identifier
 from babel.lifecycle_dispatcher import Dispatcher
 from babel.native_lifecycle import event_key
@@ -187,6 +187,7 @@ class Bridge:
     def poll(self, sid):
         from babel.account_enrollment import ensure_enrollment
         ensure_enrollment(self.account_file)
+        finish_rotation(self.helper,'opencode',sid,AuthRetry())
         box = Mailbox(self.root,self.helper,sid,client='opencode')
         with locked(box.path/'account-wake.lock'):
             state_path = box.path/'account-wake-state.json'

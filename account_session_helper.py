@@ -12,15 +12,32 @@ import os
 from pathlib import Path
 import pwd
 import secrets
+import ssl
 import stat
 import sys
+import threading
 from urllib.error import HTTPError
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
 from babel.account_bootstrap import context, local_key, PEERS, NATIVE
 from babel.core import BridgeError
 
 BASE='https://babel.255bits.com/mcp/v1'
 TOOLS=frozenset(('list_contacts','stage_message','receive_messages','claim_message','acknowledge_message','message_status','bridge_history','stage_report','read_report'))
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):return None
+
+
+_http=threading.local()
+
+
+def http_opener():
+    # Receivers poll for weeks. Loading the CA bundle for every request costs
+    # more CPU than the request itself, so keep one opener per thread.
+    if not hasattr(_http,'opener'):
+        _http.opener=build_opener(NoRedirect(),HTTPSHandler(context=ssl.create_default_context()))
+    return _http.opener
 
 
 class SessionNotPrepared(BridgeError):
@@ -155,11 +172,22 @@ class Helper:
                     private(last)
                     if previous.get('sha256')!=hashlib.sha256(token.encode()).hexdigest():raise BridgeError('Previously committed resume token changed')
                     candidate=tokenfile
-                elif candidate.exists():
-                    private(candidate);private(manifest)
-                    if json.loads(manifest.read_text())!={'event_id':resume_event}:raise BridgeError('A different resume is pending; reconcile it first')
                 else:
-                    save(candidate,self.token_factory()+'\n');save(manifest,json.dumps({'event_id':resume_event}))
+                    pending=None
+                    if candidate.exists() or candidate.is_symlink():
+                        private(candidate)
+                        if manifest.exists() or manifest.is_symlink():
+                            private(manifest);pending=json.loads(manifest.read_text())
+                    if pending!={'event_id':resume_event}:
+                        # An earlier resume may be accepted but never committed,
+                        # or have aged out unsent. Refusing the newer one left the
+                        # session locked out for good. Every resume may rotate to
+                        # a new credential, so replace the pending one. Keep an
+                        # accepted credential as the current token meanwhile.
+                        if pending and self.accepted_resume(ctx,pending.get('event_id')):
+                            replace(tokenfile,candidate.read_text().strip()+'\n')
+                        replace(candidate,self.token_factory()+'\n')
+                        replace(manifest,json.dumps({'event_id':resume_event}))
                 token=candidate.read_text().strip();credential=candidate
             if not isinstance(token,str) or not 32<=len(token)<=256 or not all(c.isalnum() or c in '_-' for c in token):raise BridgeError('Invalid private session credential')
             request={'schema_version':2,**ctx,'sha256':hashlib.sha256(token.encode()).hexdigest()}
@@ -171,13 +199,36 @@ class Helper:
             replace(name,json.dumps(request,sort_keys=True)+'\n')
             if self.legacy:
                 spool=self.root/(ctx['client']+'-auto_'+local_key(self.peer,ctx))
-                if not spool.exists():spool.mkdir(mode=0o700)
+                if not spool.exists():spool.mkdir(mode=0o700,parents=True)
                 private(spool,True)
                 target=spool/'trusted-enrollment.json'
                 if target.exists() or target.is_symlink():private(target)
                 replace(target,json.dumps(request,sort_keys=True)+'\n')
             return path,credential,request
         finally:os.close(fd)
+
+    def accepted_resume(self,ctx,event_id):
+        """Whether the operator's durable receipt covers this exact resume."""
+        if not isinstance(event_id,str) or not NATIVE.fullmatch(event_id):return False
+        from babel.native_lifecycle import event_key
+        folder=self.root/(ctx['client']+'-auto_'+local_key(self.peer,ctx))/'lifecycle-events'
+        receipt=folder/(event_key(event_id)[7:]+'.receipt')
+        if not receipt.exists() and not receipt.is_symlink():return False
+        private(receipt)
+        return True
+
+    def commit_accepted_resume(self,path,ctx):
+        """Finish a rotation the operator already accepted.
+
+        Receivers call this so mail reaches a resumed session before its agent
+        happens to use a tool. It neither mints a credential nor renews access.
+        """
+        candidate,manifest=path/'resume-token',path/'resume-event.json'
+        if not candidate.exists() or not manifest.exists():return False
+        private(manifest)
+        if not self.accepted_resume(ctx,json.loads(manifest.read_text()).get('event_id')):return False
+        self.verify(path,candidate)
+        return True
 
     def call(self,path,tool,args,credential=None,expected_digest=None,timeout=20):
         if tool not in TOOLS:raise BridgeError('Unsupported helper tool')
@@ -190,17 +241,22 @@ class Helper:
         if credential is None and (path/'resume-token').exists():
             # Authenticated verification commits the retained candidate in place.
             # No fresh credential is minted by a tool call or a retry.
-            self.verify(path,path/'resume-token')
+            try:self.verify(path,path/'resume-token')
+            except HTTPError as error:
+                # Not accepted yet: the committed credential may still be valid.
+                if error.code not in (401,403):raise
         credential=credential or path/'token';private(credential)
         token=credential.read_text().strip()
         if expected_digest is not None and hashlib.sha256(token.encode()).hexdigest()!=expected_digest:
             raise BridgeError('Pinned session credential changed',403)
-        class NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self,*args,**kwargs):return None
         data={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':tool,'arguments':args}}
         req=Request(BASE,data=json.dumps(data).encode(),headers={'Authorization':'Bearer '+token,
             'Content-Type':'application/json','Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
-        with build_opener(NoRedirect()).open(req,timeout=timeout) as response:payload=json.load(response)
+        try:
+            with http_opener().open(req,timeout=timeout) as response:payload=json.load(response)
+        except HTTPError as error:
+            error.close()  # The exception owns the socket; callers need only its code.
+            raise
         if 'error' in payload or payload['result'].get('isError'):raise BridgeError('Authenticated Babel helper call failed')
         return json.loads(payload['result']['content'][0]['text'])
 

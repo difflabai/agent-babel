@@ -134,7 +134,7 @@ class PendingBootstrapTests(DispatcherTests,unittest.TestCase):
 
     def test_helper_passes_bounded_network_timeout_to_existing_http_primitive(self):
         payload={'result':{'content':[{'text':json.dumps({'contacts':[]})}]}}
-        with patch('account_session_helper.build_opener') as opener:
+        with patch('account_session_helper.http_opener') as opener:
             opener.return_value.open.return_value=io.StringIO(json.dumps(payload))
             result=self.helper.call(self.path,'list_contacts',{},credential=self.path/'token',
                 expected_digest=read_json(self.evidence)['sha256'],timeout=2.75)

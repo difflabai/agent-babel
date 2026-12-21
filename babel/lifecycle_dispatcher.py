@@ -48,7 +48,7 @@ class Dispatcher:
 
     def flush(self, db, path, ctx):
         spool=self.helper.root/(ctx['client']+'-auto_'+local_key(self.helper.peer,ctx))
-        if not spool.exists():spool.mkdir(mode=0o700)
+        if not spool.exists():spool.mkdir(mode=0o700,parents=True)
         private(spool,True)
         folder = spool/'lifecycle-events'
         if not folder.exists(): folder.mkdir(mode=0o700)

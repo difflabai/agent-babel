@@ -17,6 +17,8 @@ def main():
     gateway.add_argument("--port", type=int, default=8080)
     gateway.add_argument("--container", action="store_true", help="Listen on private Docker network")
     modes.add_parser("wake", help="Run explicitly configured HTTPS notification worker")
+    requeue = modes.add_parser("requeue-wakes", help="Retry rejected wakes for unread messages after repairing their destination")
+    requeue.add_argument("--participant", required=True)
     modes.add_parser("backup", help="Online SQLite backup inside configured bridge data/backups")
     retire = modes.add_parser("retire", help="Retire finished threads inactive for seven days; preserve history")
     retire.add_argument("--dry-run", action="store_true", help="Preview eligible thread/message counts without retiring")
@@ -76,6 +78,23 @@ def main():
                     time.sleep(1)  # Max 60 notification attempts/minute per worker; no autonomous messages.
             except KeyboardInterrupt:
                 pass
+            finally:
+                store.close()
+        elif args.mode == "requeue-wakes":
+            import json
+            from .auth import Policy
+            from .events import EventService
+            from .wake import WakeConfig
+            auth_file, wake_file = os.environ.get("BABEL_AUTH_FILE"), os.environ.get("BABEL_WAKE_FILE")
+            if not auth_file or not wake_file:
+                raise BridgeError("Requeue requires explicit auth and wake configuration")
+            store = Store()
+            try:
+                if os.environ.get("BABEL_TRUSTED_ACCOUNTS_FILE"):
+                    from .session_leases import SessionLeases, load_accounts
+                    SessionLeases(store, load_accounts(os.environ["BABEL_TRUSTED_ACCOUNTS_FILE"]))
+                count = EventService(store, Policy.load(auth_file), WakeConfig.load(wake_file)).requeue_rejected(args.participant)
+                print(json.dumps({"participant": args.participant, "requeued": count}), flush=True)
             finally:
                 store.close()
         elif args.mode == "retire":

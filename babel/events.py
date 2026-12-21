@@ -322,7 +322,7 @@ class EventService:
                         error = "smtp_5xx" if status and status >= 500 else "smtp_4xx"
                         terminal = False
                     else:
-                        error = "http_5xx" if status >= 500 else "explicit_rejection"
+                        error = "http_5xx" if status >= 500 else "explicit_rejection_" + str(status)
                         terminal = status not in (408, 429) and status < 500
             except CallbackError as exc:
                 error = "uncertain_timeout" if exc.reason == "timeout" else exc.reason
@@ -347,6 +347,10 @@ class EventService:
                 if latest is None or dict(latest) != s:
                     # A renewal during network I/O supersedes the old response.
                     status, terminal, error = None, False, "subscription_changed"
+            if error and status is not None:
+                # The status alone separates a revoked key (401/403) from a
+                # deleted destination (404). Never log URLs, keys or bodies.
+                LOG.warning("Wake rejected: participant=%s kind=%s status=%s attempt=%s", s["role"], s["kind"], status, row["attempts"])
             state = "accepted" if accepted else ("dead" if terminal or row["attempts"] >= MAX_ATTEMPTS else "pending")
             delay = min(900, 5 * 2 ** (row["attempts"]-1))
             updated = self.store.db.execute("""UPDATE outbox SET status=?,next_attempt=?,last_error=?,lease_token=NULL,lease_until=NULL
@@ -356,6 +360,21 @@ class EventService:
                 self.store.db.execute("UPDATE subscriptions SET active=0,secret='',old_secret=NULL,gone=1 WHERE id=?", (s["id"],))
                 self.store.db.execute("UPDATE outbox SET status='canceled',last_error='subscription_gone' WHERE subscription_id=? AND status IN ('pending','leased')", (s["id"],))
         return True
+
+    def requeue_rejected(self, role):
+        """Operator recovery after repairing a rejected wake destination.
+
+        Only unread messages on a current subscription are retried. The outbox
+        row is reused, so its event ID and deduplication stay unchanged.
+        """
+        self.policy.assert_active(role)
+        with self.store.transaction():
+            return self.store.db.execute("""UPDATE outbox SET status='pending',attempts=0,next_attempt=?,
+                last_error='operator_requeued',lease_token=NULL,lease_until=NULL
+                WHERE status='dead' AND subscription_id IN
+                    (SELECT id FROM subscriptions WHERE role=? AND active=1 AND expires>?)
+                AND message_id IN (SELECT id FROM messages WHERE status='queued' AND recipient=?)""",
+                (time.time(), role, time.time(), role)).rowcount
 
     def send_mcp(self, s, row):
         old = s["old_secret"] if s["rotate_until"] and s["rotate_until"] > time.time() else None
