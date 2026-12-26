@@ -20,7 +20,7 @@ class ReadOnlySessionPathTests(unittest.TestCase):
         self.root=self.base/'automatic-instances'
         self.ctx={'client':'codex','native_id':'20000000-0000-4000-8000-000000000001',
                   'kind':'bootstrap','event_id':'bootstrap:20000000-0000-4000-8000-000000000001'}
-        self.who=patch.object(helper.pwd,'getpwuid',return_value=SimpleNamespace(pw_name='mikkel'))
+        self.who=patch('pwd.getpwuid',return_value=SimpleNamespace(pw_name='mikkel'))
         self.who.start();self.addCleanup(self.who.stop)
 
     def reader(self):

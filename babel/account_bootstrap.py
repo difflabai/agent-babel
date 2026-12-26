@@ -10,13 +10,23 @@ import json
 import os
 import re
 from .core import BridgeError, fields
+from .account_peers import PEERS
 
 UUID = re.compile(r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\Z')
-# Identical trusted-account and resume validation used by the installed client.
-PEERS = frozenset(('mikkel@pop-os', 'work@pop-os', 'ntc@laptop'))
 OPENCODE_SESSION = re.compile(r'ses_[A-Za-z0-9]{8,124}\Z')
 OPENCODE_MESSAGE = re.compile(r'msg_[A-Za-z0-9]{8,124}\Z')
 NATIVE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_:-]{7,127}\Z')
+
+
+def cli_context(client, *, env=None):
+    """The CLI's own exported session, for explicit setup outside a startup hook."""
+    env = os.environ if env is None else env
+    variable = {'codex': 'CODEX_THREAD_ID', 'claude': 'CLAUDE_CODE_SESSION_ID'}.get(client)
+    native = env.get(variable) if variable else None
+    if env.get('CLAUDE_CODE_REMOTE') == 'true' or not isinstance(native, str) or not UUID.fullmatch(native):
+        raise BridgeError('Current local CLI session required')
+    native = native.lower()
+    return {'client': client, 'native_id': native, 'event_id': 'bootstrap:' + native, 'kind': 'bootstrap'}
 
 
 def context(client, *, env=None, hook=None):

@@ -43,16 +43,18 @@ SCAN_DELAY = 20
 RESCAN = 'rescan.pending'
 PASS_SECONDS = 45
 SSH_SECONDS = 10
-SSH = ('/usr/bin/ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+SSH_FLAGS = ('/usr/bin/ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
        '-o', 'PreferredAuthentications=publickey', '-o', 'PasswordAuthentication=no',
        '-o', 'KbdInteractiveAuthentication=no', '-o', 'NumberOfPasswordPrompts=0',
        '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=1',
        '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
        '-o', 'PermitLocalCommand=no', '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none',
-       '-o', 'HostName=159.195.17.119', '-o', 'User=root', '-o', 'Port=22',
+       '-o', 'HostName=159.195.17.119', '-o', 'Port=22',
        '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'RemoteCommand=none',
-       '-o', 'SendEnv=-*', '-o', 'LogLevel=ERROR',
-       'root@159.195.17.119', '/usr/local/sbin/agent-babel-trusted-session')
+       '-o', 'SendEnv=-*', '-o', 'LogLevel=ERROR')
+OPERATOR_COMMAND = '/usr/local/sbin/agent-babel-trusted-session'
+SSH = (*SSH_FLAGS, '-o', 'User=root', 'root@159.195.17.119', OPERATOR_COMMAND)
+SCOPED = 'pinned-ssh-session'
 
 
 class TransportUnavailable(RuntimeError):
@@ -132,6 +134,7 @@ class Configuration:
             raise BridgeError('Canonical owning account required')
         self.root = expected.parent
         self.enabled = False
+        self.scoped = False
         transport = self.root / TRANSPORT_FILE
         # Default disabled, including accounts with no integration installed.
         if not transport.exists() and not transport.is_symlink():
@@ -147,8 +150,9 @@ class Configuration:
         data = read_json(transport)
         if (not isinstance(data, dict) or set(data) != {'schema_version', 'enabled', 'transport'}
                 or type(data['schema_version']) is not int or data['schema_version'] != 1
-                or type(data['enabled']) is not bool or data['transport'] != 'pinned-ssh-operator'):
+                or type(data['enabled']) is not bool or data['transport'] not in ('pinned-ssh-operator', SCOPED)):
             raise BridgeError('Explicit private operator transport required')
+        self.scoped = data['transport'] == SCOPED
         self.enabled = data['enabled']
         self.instances = self.root / 'automatic-instances'
         self.state = self.root / STATE_DIRECTORY
@@ -213,21 +217,40 @@ def bounded_process(argv, data, *, env, timeout):
 
 
 class SSHTransport:
-    def __init__(self, home):
+    def __init__(self, home, *, scoped=False):
         self.home = home
+        self.scoped = scoped
 
-    def submit(self, peer, request, timeout=SSH_SECONDS):
+    def command(self, peer):
         if peer not in PEERS:
             raise BridgeError('Unapproved private account')
-        raw = bounded_process([*SSH, peer], (canonical(request) + '\n').encode(),
-                              env=ssh_environment(self.home), timeout=timeout)
+        if not self.scoped:
+            return [*SSH, peer]
+        root = self.home / '.config/255bits/agent-babel'
+        key, hosts = root / 'enrollment-key', root / 'enrollment-host'
+        for path in (key, hosts):
+            private(path)
+            if path.stat().st_nlink != 1:
+                raise BridgeError('Account-local enrollment files required')
+        return [*SSH_FLAGS, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+                '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'UpdateHostKeys=no',
+                '-o', 'UserKnownHostsFile=' + str(hosts), '-i', str(key),
+                'babel-enroll@159.195.17.119', OPERATOR_COMMAND, peer]
+
+    def submit(self, peer, request, timeout=SSH_SECONDS):
+        env = ssh_environment(self.home)
+        if self.scoped:
+            env.pop('SSH_AUTH_SOCK', None)
+        raw = bounded_process(self.command(peer), (canonical(request) + '\n').encode(),
+                              env=env, timeout=timeout)
         try:
             return json.loads(raw)
         except (ValueError, UnicodeError):
             raise OperatorRejected('Unverified operator reply') from None
 
 
-def validate_request(peer, folder, path, request, now):
+def validate_evidence(request, now):
+    """Schema shared by the local spool and restricted private operator."""
     required = {'schema_version', 'client', 'native_id', 'sha256', 'event_id', 'kind', 'observed_at'}
     if (not isinstance(request, dict) or set(request) - {'existing_participant'} != required
             or type(request['schema_version']) is not int or request['schema_version'] != 2):
@@ -244,12 +267,18 @@ def validate_request(peer, folder, path, request, now):
     observed = request['observed_at']
     if type(observed) not in (int, float) or not math.isfinite(observed) or not 0 < observed <= now:
         raise BridgeError('Invalid native observation time')
-    if folder != client + '-auto_' + local_key(peer, request) or path.name != event_key(event)[7:] + '.json':
-        raise BridgeError('Native metadata path mismatch')
     # Adopted mappings retain their separate reviewed manual operator path.
     # Their exact granted conversation is not present in native event metadata.
     if 'existing_participant' in request:
         raise BridgeError('Reviewed legacy operator mapping required')
+    return request
+
+
+def validate_request(peer, folder, path, request, now):
+    validate_evidence(request, now)
+    if (folder != request['client'] + '-auto_' + local_key(peer, request)
+            or path.name != event_key(request['event_id'])[7:] + '.json'):
+        raise BridgeError('Native metadata path mismatch')
     return request
 
 
@@ -290,7 +319,7 @@ def receipt(path, request):
 class Drainer:
     def __init__(self, config, *, transport=None, clock=time.time, monotonic=time.monotonic):
         self.config, self.clock, self.monotonic = config, clock, monotonic
-        self.transport = transport or SSHTransport(config.home)
+        self.transport = transport or SSHTransport(config.home, scoped=config.scoped)
         self.counts = {'accepted': 0, 'receipts': 0, 'rejected': 0, 'invalid': 0, 'stale': 0}
 
     def state(self):
@@ -475,7 +504,8 @@ class Drainer:
                     except (BridgeError, OSError, ValueError, TypeError):
                         self.counts['invalid'] += 1
                         continue
-                    if not current.enabled or current.peer != self.config.peer:
+                    if (not current.enabled or current.peer != self.config.peer
+                            or current.scoped != self.config.scoped):
                         groups = []
                         break  # Owner opt-out stops later submissions in this pass.
                     if not unchanged:

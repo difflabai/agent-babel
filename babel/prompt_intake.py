@@ -7,10 +7,10 @@ never reaches disk. No processes, network calls or background services are used.
 import hashlib
 import json
 import os
-import pwd
 import re
 import stat
 import time
+from .account_peers import approved_owner
 
 UUID = re.compile(r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\Z')
 MAX_PENDING = 128
@@ -88,7 +88,7 @@ def observation(clock=time.time):
 
 
 def location(root, peer, sid, create=False):
-    if peer not in ('mikkel@pop-os', 'work@pop-os') or pwd.getpwuid(os.getuid()).pw_name != peer.split('@')[0]:
+    if not approved_owner(peer):
         raise ValueError('Prompt account is not approved')
     root = no_symlinks(root)
     if create:

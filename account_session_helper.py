@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
-"""Opt-in Pop account helper. Private token, no per-session name/enrollment UI.
-
-The pinned operator collector submits trusted-enrollment.json (digest only).
-This program is not installed/enabled by this patch. Existing babel-instance
-mailboxes and files are never modified. Same-UID processes are trusted together.
-"""
+"""Opt-in account helper. Credentials stay local. Same-UID processes are trusted together."""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
-import pwd
 import secrets
 import stat
 import sys
 import tempfile
 import threading
 from urllib.error import HTTPError
-from babel.account_bootstrap import context, local_key, PEERS, NATIVE
+from babel.account_bootstrap import cli_context, context, local_key, NATIVE
+from babel.account_peers import approved_owner
 from babel.core import BridgeError
 from babel.compact import encode, present
 from babel.tool_response import decode, INVALID, ToolFailure, tool_hint
@@ -123,7 +118,7 @@ def bind_reviewed(helper, config_dir, ctx):
 
 class Helper:
     def __init__(self, root, peer, *, token_factory=None):
-        if peer not in PEERS or pwd.getpwuid(os.getuid()).pw_name!=peer.split('@')[0]:
+        if not approved_owner(peer):
             raise BridgeError('Automatic worker account is not approved',403)
         self.root,self.peer=Path(root),peer
         self.token_factory=token_factory or (lambda:secrets.token_hex(32))
@@ -307,10 +302,45 @@ class Helper:
         return {'verified':True,'contacts':contacts}
 
 
+def connect(account_file, client):
+    """Explicit setup from this running CLI. Never infer a turn or resume."""
+    import time
+    from babel.account_enrollment import (Configuration, SSHTransport, accepted_reply,
+                                          OperatorRejected, TransportUnavailable)
+    ctx = cli_context(client)
+    config = Configuration(account_file)
+    if not config.enabled:
+        raise BridgeError('Account enrollment disabled')
+    helper = Helper(config.instances, config.peer)
+    bind_reviewed(helper, config.root, ctx)
+    try:
+        path = helper.path(ctx)
+    except SessionNotPrepared:
+        path = None
+    if path and (path / 'token').is_file():
+        try:
+            return {'verified': True, 'contacts': helper.call(path, 'list_contacts', {})['contacts']}
+        except HTTPError as exc:
+            if exc.code not in (401, 403) or helper.legacy or (path / 'resume-token').exists():
+                raise
+    if helper.legacy:
+        raise BridgeError('Reviewed legacy operator mapping required')
+    observed = time.time()
+    path, credential, request = helper.prepare(ctx)
+    request['observed_at'] = observed
+    transport = SSHTransport(config.home, scoped=config.scoped)
+    try:
+        reply = transport.submit(config.peer, request)
+        accepted_reply(config.peer, request, reply, time.time())
+    except (OperatorRejected, TransportUnavailable):
+        raise BridgeError('Native enrollment unavailable') from None
+    return helper.verify(path, credential)
+
+
 def main():
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=('bootstrap','tool'))
+    p.add_argument('action',choices=('bootstrap','tool','connect'))
     p.add_argument('--client',choices=('codex','claude','cursor','opencode','grokbot'),required=True)
     p.add_argument('--account-file',required=True,help='Owned private one-time account config, not a secret')
     p.add_argument('--hook-context',action='store_true',help='Read actual Claude/Cursor SessionStart JSON on stdin')
@@ -320,6 +350,12 @@ def main():
     p.add_argument('--native-session',help='Actual Claude/Cursor context captured by its account-local startup hook')
     a=p.parse_args()
     try:
+        if a.action=='connect':
+            if (a.native_session is not None or a.legacy_instance is not None or a.hook_context
+                    or a.resume_event is not None or a.tool is not None):
+                p.error('connect uses only the current native CLI environment')
+            print(encode(connect(a.account_file, a.client)))
+            return
         config=Path(a.account_file);private(config)
         if config.stat().st_size>4096:raise BridgeError('Account configuration too large')
         cfg=json.loads(config.read_text())
@@ -361,6 +397,8 @@ def main():
         p.exit(2,'Babel native session is not prepared; its trusted startup hook must prepare it. No session state was created.\n')
     except (BridgeError,OSError,ValueError,KeyError,RecursionError) as error:
         # Never dump exception URLs, tokens, config, headers or provider payloads.
+        if a.action=='connect':
+            p.exit(2,'Babel setup unavailable. Check the current CLI, enrollment and native resume after expiry.\n')
         hint=tool_hint(error) if a.action=='tool' else None
         if hint:p.exit(2,hint+'\n')
         p.exit(2,'Babel account helper failed; preserve its existing instance and private enrollment request.\n')
