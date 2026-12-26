@@ -304,9 +304,13 @@ class Helper:
 
 def connect(account_file, client):
     """Explicit setup from this running CLI. Never infer a turn or resume."""
+    import sqlite3
     import time
-    from babel.account_enrollment import (Configuration, SSHTransport, accepted_reply,
+    from babel.account_enrollment import (Configuration, SSHTransport, accepted_reply, read_json,
+                                          receipt, validate_request, IDLE,
                                           OperatorRejected, TransportUnavailable)
+    from babel.lifecycle_dispatcher import Dispatcher
+    from babel.native_lifecycle import event_key
     ctx = cli_context(client)
     config = Configuration(account_file)
     if not config.enabled:
@@ -325,13 +329,29 @@ def connect(account_file, client):
                 raise
     if helper.legacy:
         raise BridgeError('Reviewed legacy operator mapping required')
-    observed = time.time()
-    path, credential, request = helper.prepare(ctx)
-    request['observed_at'] = observed
+    # Share the startup lock, immutable evidence and receipt with the native
+    # dispatcher. Otherwise later turns look like bare events to the drainer.
+    try:
+        Dispatcher(helper).prepare_cli(client)
+    except sqlite3.Error:
+        raise BridgeError('Native enrollment journal unavailable') from None
+    path = helper.path(ctx)
+    event = path / 'lifecycle-events' / (event_key(ctx['event_id'])[7:] + '.json')
+    credential = path / 'token'
+    private(credential)
+    digest = hashlib.sha256(credential.read_text().strip().encode()).hexdigest()
+    now = time.time()
+    request = validate_request(config.peer, path.name, event, read_json(event), now)
+    current = Configuration(account_file)
+    if (not current.enabled or current.peer != config.peer or current.scoped != config.scoped
+            or any(request[k] != v for k, v in ctx.items()) or request['sha256'] != digest
+            or now - request['observed_at'] >= IDLE or (path / 'resume-token').exists()):
+        raise BridgeError('Native startup evidence unavailable')
     transport = SSHTransport(config.home, scoped=config.scoped)
     try:
         reply = transport.submit(config.peer, request)
         accepted_reply(config.peer, request, reply, time.time())
+        receipt(event, request)
     except (OperatorRejected, TransportUnavailable):
         raise BridgeError('Native enrollment unavailable') from None
     return helper.verify(path, credential)
@@ -354,7 +374,8 @@ def main():
             if (a.native_session is not None or a.legacy_instance is not None or a.hook_context
                     or a.resume_event is not None or a.tool is not None):
                 p.error('connect uses only the current native CLI environment')
-            print(encode(connect(a.account_file, a.client)))
+            result = connect(a.account_file, a.client)
+            print(encode({'verified': result['verified'], **present('list_contacts', {}, lambda _: result)}))
             return
         config=Path(a.account_file);private(config)
         if config.stat().st_size>4096:raise BridgeError('Account configuration too large')
@@ -394,6 +415,8 @@ def main():
             result=with_reporting_policy(path,result,compact=data.get('compact',True))
         print(encode(result))
     except SessionNotPrepared:
+        if a.client in ('codex', 'claude'):
+            p.exit(2,'No mailbox yet. Run ~/.local/bin/babel-instance setup --client '+a.client+' in this session. No session state was created.\n')
         p.exit(2,'Babel native session is not prepared; its trusted startup hook must prepare it. No session state was created.\n')
     except (BridgeError,OSError,ValueError,KeyError,RecursionError) as error:
         # Never dump exception URLs, tokens, config, headers or provider payloads.

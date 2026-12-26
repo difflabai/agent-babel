@@ -81,5 +81,5 @@ class ReadOnlySessionPathTests(unittest.TestCase):
              patch.object(helper.Helper,'call') as network:
             with self.assertRaises(SystemExit) as error:helper.main()
         self.assertEqual(error.exception.code,2);network.assert_not_called()
-        self.assertIn('trusted startup hook must prepare it',stderr.getvalue())
+        self.assertIn('babel-instance setup --client codex',stderr.getvalue())
         self.assertFalse(self.root.exists())

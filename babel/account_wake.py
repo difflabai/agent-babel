@@ -169,6 +169,13 @@ class Mailbox:
             if not self.path.exists():
                 raise Deferred('Session bootstrap pending')
             private(self.path, True)
+            if (not (self.path / 'trusted-enrollment.json').exists()
+                    and not (self.path / 'trusted-enrollment.json').is_symlink()
+                    and not (self.path / 'token').exists() and not (self.path / 'token').is_symlink()
+                    and any((self.path / p).exists() for p in ('lifecycle.sqlite3', 'prompt-events'))):
+                # A hook can precede explicit setup in an already running CLI.
+                # Polling must not prepare, enroll or renew that mailbox.
+                raise Deferred('Session bootstrap pending')
             manifest = read_json(self.path / 'trusted-enrollment.json', 4096)
             if manifest.get('native_id') != sid:
                 raise ValueError('Native mailbox mismatch')
