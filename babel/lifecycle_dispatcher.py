@@ -228,7 +228,7 @@ class Dispatcher:
         finally: os.close(fd)
 
 
-def main(raw=None):
+def main(raw=None, *, invocation=None):
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--client',choices=('codex','claude','opencode','grokbot'),required=True)
@@ -244,7 +244,8 @@ def main(raw=None):
         if len(raw)>65536: raise BridgeError('Native hook input too large')
         h=Helper(file.parent/'automatic-instances',config['peer'])
         data=json.loads(raw)
-        result=Dispatcher(h).dispatch(a.client,data,env=os.environ)
+        dispatcher = Dispatcher(h, invocation=invocation_context if invocation is None else lambda: invocation)
+        result=dispatcher.dispatch(a.client,data,env=os.environ)
         if result.get('status') == 'already_acknowledged':
             # End this synthetic turn quietly, without a model request or
             # a hook failure. No other prompt receives a stop decision.

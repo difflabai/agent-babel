@@ -107,6 +107,20 @@ deterministic account mailbox or an exact, previously reviewed legacy binding.
 It does not enroll a new mailbox, adopt a similarly named session, create a
 credential, broaden a conversation grant, or produce lifecycle activity from polls.
 
+The Linux Codex command hook waits up to 1.5 seconds for a reply within its
+three-second native timeout. A single local child runs the lifecycle handler.
+It closes the native command pipes before touching the mailbox, so a slow
+filesystem, lock or receipt lookup cannot hold the command open. The hook
+captures the original runtime identity before a resume. If the wait expires,
+Codex receives an empty response and proceeds normally. The child can finish
+recording that same event within a 15-second total limit. If it remains
+blocked past that limit, the event may be missing. The next genuine native
+event can retry work already recorded in the lifecycle database.
+
+Only an on-time, verified acknowledgment can suppress a synthetic prompt.
+An empty response does not confirm enrollment or delivery. A late hook cannot
+insert advisory text or stop a turn already in progress.
+
 The receiver uses the account's existing private native control socket. It verifies
 the socket's UNIX peer and uses bounded, standard-library WebSocket metadata calls.
 It does not start or resume Codex threads. A thread must already be loaded and
