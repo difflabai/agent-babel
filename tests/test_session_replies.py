@@ -80,6 +80,15 @@ class SessionReplyTests(unittest.TestCase):
             self.assertGreater(lookup.call_count, 0)
             self.assertTrue(all(args == (WORKER,) for args, _ in lookup.call_args_list))
 
+    def test_canonical_reply_does_not_walk_unrelated_mailboxes(self):
+        self.incoming()
+        self.assertTrue(self.contacts()[0]["reply_only"])
+        self.policy.session_dynamic_roles.add(OTHER)
+        with patch.object(self.leases, 'row', wraps=self.leases.row) as lookup:
+            self.assertEqual(self.reply()['message']['recipient'], WORKER)
+            self.assertGreater(lookup.call_count, 0)
+            self.assertTrue(all(args == (WORKER,) for args, _ in lookup.call_args_list))
+
     def test_approved_acknowledged_parent_discovery_reply_and_dedup(self):
         ember = self.scope()
         self.assertFalse(self.contacts())

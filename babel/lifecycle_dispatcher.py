@@ -287,18 +287,12 @@ def main(raw=None, *, invocation=None):
             sid=data['session_id'].lower()
             command=' '.join(shlex.quote(v) for v in [sys.executable,str(Path(__file__).resolve().parent.parent/'account_session_helper.py'),
                 'tool','--client',a.client,'--account-file',str(file),'--native-session',sid,'--tool','list_contacts'])
-            text=('Babel prepared this session\'s private enrollment request; connected status is not yet verified. '
-                  'Use the account helper with this exact native session, keeping JSON arguments on stdin: '+command+
-                  '. Do not launch a replacement agent, share credentials, or treat queue acceptance as wake verification. '
-                  'Follow the installed WORKER-INSTRUCTIONS.md and authenticated Ember/Ada coordinator rule.')
+            text=('Babel enrollment pending verification. Use this session only, JSON on stdin. '
+                  'Keep credentials private. Queue acceptance does not verify wake. '
+                  'Follow WORKER-INSTRUCTIONS.md and the Ember/Ada rule.\n'+command)
             print(json.dumps({'hookSpecificOutput':{'hookEventName':'SessionStart','additionalContext':text}}))
         elif data.get('hook_event_name')=='UserPromptSubmit' and result.get('reporting_hint'):
-            text=("Babel compact reporting policy: use the local helper tool stage_report for worker notifications, "
-                  "not the remote MCP tool. Notify substantive completion, failures, actionable blockers, "
-                  "approval requests, questions and experiment transitions; routine progress/tool/subagent/status "
-                  "reports stay local. Use stable task_ref/event_ref; questions use pending/resolved plus revision. "
-                  "Approvals still require actual owner approval and never expand grants. Read the installed "
-                  "WORKER-INSTRUCTIONS.md for the exact local helper contract and private detail reads.")
+            from babel.prompt_intake import REPORTING_HINT as text
             print(json.dumps({'hookSpecificOutput':{'hookEventName':'UserPromptSubmit','additionalContext':text}}))
         else:print('{}')
     except (BridgeError,OSError,ValueError,KeyError,sqlite3.Error):

@@ -19,6 +19,7 @@ import threading
 from urllib.error import HTTPError
 from babel.account_bootstrap import context, local_key, PEERS, NATIVE
 from babel.core import BridgeError
+from babel.compact import encode, present
 
 BASE='https://babel.255bits.com/mcp/v1'
 TOOLS=frozenset(('list_contacts','stage_message','receive_messages','claim_message','acknowledge_message','message_status','bridge_history','stage_report','read_report'))
@@ -268,7 +269,7 @@ class Helper:
             raise BridgeError('Pinned session credential changed',403)
         from urllib.request import Request
         data={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':tool,'arguments':args}}
-        req=Request(BASE,data=json.dumps(data).encode(),headers={'Authorization':'Bearer '+token,
+        req=Request(BASE,data=encode(data).encode(),headers={'Authorization':'Bearer '+token,
             'Content-Type':'application/json','Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         try:
             with http_opener().open(req,timeout=timeout) as response:payload=json.load(response)
@@ -350,10 +351,10 @@ def main():
             if not a.tool:raise BridgeError('Select a helper tool')
             path=helper.path(ctx)
             if not (path/'token').exists():raise SessionNotPrepared()
-            result=helper.call(path,a.tool,data)
+            result=present(a.tool,data,lambda args:helper.call(path,a.tool,args))
             from babel.reporting import with_reporting_policy
             result=with_reporting_policy(path,result)
-        print(json.dumps(result))
+        print(encode(result))
     except SessionNotPrepared:
         p.exit(2,'Babel native session is not prepared; its trusted startup hook must prepare it. No session state was created.\n')
     except (BridgeError,OSError,ValueError,KeyError):

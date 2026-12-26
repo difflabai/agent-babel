@@ -178,3 +178,36 @@ test('stage_message contract rejects message aliases before helper work without 
   assert.deepEqual(f.calls.at(-1),['tool',{session_id:sid,operation:'stage_message',arguments:args}]);
   assert.equal(asks,1);assert.match(f.hooks.tool.babel.description,/text, message_id/);await f.hooks.dispose();
 });
+
+test('UTF-8 split across stdout chunks stays exact and byte limits prevent oversized context', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'babel-native-unicode-'));
+  const originalPath = process.env.PATH;
+  const source = `#!${process.execPath}
+    let data = '';
+    process.stdin.on('data', chunk => { data += chunk });
+    process.stdin.on('end', () => {
+      const {operation} = JSON.parse(data);
+      if (!operation) return process.stdout.write('{}');
+      const raw = Buffer.from(JSON.stringify({text:'🪶'.repeat(operation === 'bridge_history' ? 17000 : 1)}));
+      const split = raw.indexOf(0xf0) + 2;
+      process.stdout.write(raw.subarray(0, split));
+      setTimeout(() => process.stdout.write(raw.subarray(split)), 30);
+    });`;
+  await writeFile(join(root, 'python3'), source, {mode:0o700});
+  process.env.PATH = root + ':' + originalPath;
+  let hooks;
+  try {
+    const client = {session:{get:async()=>({data:{id:sid,directory:root,time:{}}})}};
+    hooks = await BabelWake({client, directory:root});
+    await hooks.event({event:{type:'session.created', properties:{info:{id:sid}}}});
+    const run = (operation, args={}) => hooks.tool.babel.execute({operation,arguments:args},
+      {sessionID:sid, directory:root, ask:async()=>{}});
+    assert.deepEqual(JSON.parse(await run('claim_message')), {text:'🪶'});
+    await assert.rejects(run('bridge_history'), /smaller page/);
+    await assert.rejects(run('stage_message',{text:'🪶'.repeat(16000)}), /Invalid Babel/);
+  } finally {
+    await hooks?.dispose();
+    process.env.PATH = originalPath;
+    await rm(root, {recursive:true, force:true});
+  }
+});

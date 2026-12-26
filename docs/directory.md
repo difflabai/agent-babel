@@ -1,5 +1,8 @@
 # Readable contacts and sending
 
+This page describes full results. See [compact views](compact.md) for contact
+search, paged discovery and smaller message receipts.
+
 Schema 3 participants may have operator-managed `display_name`, `platform`, `role`
 and `aliases` metadata. The immutable `owner.client.instance` ID, explicit client,
 credentials, owner, activation, expiry and grants remain authoritative. Metadata
