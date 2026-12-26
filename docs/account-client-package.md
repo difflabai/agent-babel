@@ -30,6 +30,12 @@ credential rotation/recovery, meaningful-work classification and reporting polic
 retain their installed behavior. These are trusted local assertions, not provider
 attestation. Hosted Claude and unsupported native contexts remain rejected.
 
+The packaged `babel/tool_response.py` checks result bindings and selects short
+diagnostics. `babel/compact.py` limits what the model sees on ordinary tool
+calls. See [compact results](compact.md) for the full-row option, scoped
+search and private report paging. Receivers still use the complete authenticated
+rows when fingerprinting and checking receipts.
+
 ## Source and scope
 
 The prior lifecycle distribution was an 80-file source archive installed on

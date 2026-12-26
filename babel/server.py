@@ -80,7 +80,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self, status, body=None, content_type="application/json", extra=None):
         payload = b"" if body is None else (
-            body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8"))
+            body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))

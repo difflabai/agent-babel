@@ -66,6 +66,11 @@ test('native prompts carry IDs without text persistence; Babel wakes are never a
   await f.hooks['chat.message']({sessionID:sid},{message:{id:mid},parts:[{type:'text',text:'Babel wake'}]});
   assert.equal(f.calls.length,1);
   const output={system:[]};await f.hooks['experimental.chat.system.transform']({sessionID:sid},output);assert.match(output.system[0],/native babel tool/);assert.doesNotMatch(output.system[0],/account_session_helper.py|WORKER-INSTRUCTIONS.md/);assert.match(output.system[0],new RegExp(sid));
+  assert.ok(Buffer.byteLength(output.system[0]) < 1550);
+  for (const text of ['Verify once', 'claimed:false', 'acknowledge_message', 'reply_to', 'stage_report',
+    'read_report', 'bits255.dots.ada_20261002', 'bits255.grokbot.grok_20261002', 'never grant owner consent']) {
+    assert.ok(output.system[0].includes(text), text);
+  }
   await f.hooks.dispose();await f.runTick();assert.equal(f.nativeCalls.length,0);
 });
 
@@ -177,4 +182,48 @@ test('stage_message contract rejects message aliases before helper work without 
   await f.hooks.tool.babel.execute({operation:'stage_message',arguments:args},context);
   assert.deepEqual(f.calls.at(-1),['tool',{session_id:sid,operation:'stage_message',arguments:args}]);
   assert.equal(asks,1);assert.match(f.hooks.tool.babel.description,/text, message_id/);await f.hooks.dispose();
+});
+
+test('UTF-8 split across stdout chunks stays exact and byte limits prevent oversized context', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'babel-native-unicode-'));
+  const originalPath = process.env.PATH;
+  const source = `#!${process.execPath}
+    let data = '';
+    process.stdin.on('data', chunk => { data += chunk });
+    process.stdin.on('end', () => {
+      const {operation} = JSON.parse(data);
+      if (!operation) return process.stdout.write('{}');
+      if (operation === 'acknowledge_message') {
+        process.stderr.write('secret operator error');
+        process.exitCode = 2;
+        return process.stdout.write(JSON.stringify({error:'Renew claim_message with the same IDs.'}));
+      }
+      if (operation === 'message_status') {
+        process.exitCode = 2;
+        return process.stdout.write('secret malformed response');
+      }
+      const raw = Buffer.from(JSON.stringify({text:'🪶'.repeat(operation === 'bridge_history' ? 17000 : 1)}));
+      const split = raw.indexOf(0xf0) + 2;
+      process.stdout.write(raw.subarray(0, split));
+      setTimeout(() => process.stdout.write(raw.subarray(split)), 30);
+    });`;
+  await writeFile(join(root, 'python3'), source, {mode:0o700});
+  process.env.PATH = root + ':' + originalPath;
+  let hooks;
+  try {
+    const client = {session:{get:async()=>({data:{id:sid,directory:root,time:{}}})}};
+    hooks = await BabelWake({client, directory:root});
+    await hooks.event({event:{type:'session.created', properties:{info:{id:sid}}}});
+    const run = (operation, args={}) => hooks.tool.babel.execute({operation,arguments:args},
+      {sessionID:sid, directory:root, ask:async()=>{}});
+    assert.deepEqual(JSON.parse(await run('claim_message')), {text:'🪶'});
+    await assert.rejects(run('acknowledge_message'), {message:'Renew claim_message with the same IDs.'});
+    await assert.rejects(run('message_status'), {message:'Babel helper unavailable; pending evidence retained.'});
+    await assert.rejects(run('bridge_history'), /smaller page/);
+    await assert.rejects(run('stage_message',{text:'🪶'.repeat(16000)}), /Invalid Babel/);
+  } finally {
+    await hooks?.dispose();
+    process.env.PATH = originalPath;
+    await rm(root, {recursive:true, force:true});
+  }
 });

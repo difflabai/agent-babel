@@ -73,7 +73,10 @@ def contacts(policy, source, routes):
             continue
         info = describe(policy, recipient)
         entry = policy.participants[recipient] if policy and policy.multi_owner else {}
+        # The dynamic reverse edge may only be used with an approved parent.
+        reply_only = policy and policy.multi_owner and (conversation, sender, recipient) not in policy.routes
         result.append({"recipient": recipient, "conversation_id": conversation,
+                       **({"reply_only": True} if reply_only else {}),
                        "send_to": handle(source, recipient, conversation),
                        **{k: v for k, v in info.items() if k != "id"},
                        "aliases": list(entry.get("aliases", []))})
@@ -99,7 +102,7 @@ def resolve(policy, source, selector, conversation, choices, parent=None):
     if canonical:
         return selector, conversation if conversation is not None else (parent["conversation_id"] if parent else None)
     candidates = []
-    for contact in choices:
+    for contact in choices():
         if conversation is not None and contact["conversation_id"] != conversation:
             continue
         if selector.startswith("contact:"):
@@ -123,6 +126,8 @@ def resolve(policy, source, selector, conversation, choices, parent=None):
         raise BridgeError("Recipient is unavailable in this scope; refresh list_contacts and use its send_to handle", 403)
     if len(candidates) != 1:
         options = [{"name": label(c), "send_to": c["send_to"], "conversation_id": c["conversation_id"]}
-                   for c in candidates]
-        raise BridgeError("Ambiguous recipient; choose a send_to handle: " + json.dumps(options, ensure_ascii=False), 409)
+                   for c in candidates[:4]]
+        more = " More matches available via list_contacts(query)." if len(candidates) > 4 else ""
+        raise BridgeError("Ambiguous recipient; choose a send_to handle: " +
+                          json.dumps(options, ensure_ascii=False, separators=(",", ":")) + more, 409)
     return candidates[0]["recipient"], candidates[0]["conversation_id"]

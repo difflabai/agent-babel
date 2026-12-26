@@ -15,12 +15,9 @@ import time
 UUID = re.compile(r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\Z')
 MAX_PENDING = 128
 REPORTING_HINT = (
-    'Babel compact reporting policy: use the local helper tool stage_report for worker notifications, '
-    'not the remote MCP tool. Notify substantive completion, failures, actionable blockers, '
-    'approval requests, questions and experiment transitions; routine progress/tool/subagent/status '
-    'reports stay local. Use stable task_ref/event_ref; questions use pending/resolved plus revision. '
-    'Approvals still require actual owner approval and never expand grants. Read the installed '
-    'WORKER-INSTRUCTIONS.md for the exact local helper contract and private detail reads.'
+    'Local stage_report only for completion, failure, blockers, approvals, questions and experiment '
+    'transitions. Keep routine activity local. Stable task_ref/event_ref, question state/revision. '
+    'Owner consent stays required. See WORKER-INSTRUCTIONS.md.'
 )
 
 

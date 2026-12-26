@@ -140,6 +140,17 @@ class CodexWakeTests(AccountWakeFixture, unittest.TestCase):
         delivery.persist()
         self.assertFalse(wake.acknowledged_notice(self.helper, SID, prompt))
 
+    def test_pre_upgrade_notice_needs_the_same_exact_proof(self):
+        self.assertEqual(self.delivery().step(), 1)
+        mid = self.rows[0]['id']
+        old = wake.notice(self.box, mid, wake.wake_claim(self.box, mid), legacy=True)
+        self.assertLess(len(self.native.queue.call_args.args[2]), len(old))
+        self.assertFalse(wake.acknowledged_notice(self.helper, SID, old))
+        self.acked = True
+        self.assertTrue(wake.acknowledged_notice(self.helper, SID, old))
+        self.assertFalse(wake.acknowledged_notice(self.helper, SID, old + " extra"))
+        self.assertFalse(wake.acknowledged_notice(self.helper, SID2, old))
+
     def test_unread_expired_offline_or_changed_messages_do_not_stop_a_turn(self):
         self.assertEqual(self.delivery().step(), 1)
         prompt = self.native.queue.call_args.args[2]

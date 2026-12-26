@@ -208,7 +208,7 @@ def wake_claim(box, mid):
     return 'wake_' + hashlib.sha256((box.participant + ':' + box.sid + ':' + mid).encode()).hexdigest()
 
 
-def notice(box, mid, claim):
+def notice(box, mid, claim, *, legacy=False):
     import shlex
     if box.client == 'opencode':
         return ('Babel mailbox notification for ' + box.participant + '. Message ID: ' + mid +
@@ -221,8 +221,16 @@ def notice(box, mid, claim):
     command = shlex.join([sys.executable, helper, 'tool', '--client', box.client, '--account-file',
                           str(box.root / 'trusted-account.json'), '--native-session', box.sid,
                           '--tool', 'claim_message'])
-    return ('Babel mailbox notification for ' + box.participant + '. Message ID: ' + mid +
-            '. Reserved claim ID: ' + claim + '. Renew this EXACT claim using ' + command +
+    prefix = ('Babel mailbox notification for ' + box.participant + '. Message ID: ' + mid +
+              '. Reserved claim ID: ' + claim)
+    if not legacy:
+        return (prefix + '. Renew via ' + command +
+                ' (JSON stdin: message_id, claim_id). Skip claimed:false. Read authenticated source and text, '
+                'then acknowledge_message with both IDs. Apply Ember/Ada rules. Reply in-thread with reply_to. '
+                'Receipt is not completion.')
+    # Notices already in the Codex queue must still match *exactly* after
+    # an upgrade. Never weaken the ledger and authenticated receipt checks.
+    return (prefix + '. Renew this EXACT claim using ' + command +
             ', with message_id and claim_id as JSON on stdin. If claimed is false, skip it. '
             'Read authenticated sender, acknowledge receipt with the same claim ID, then handle '
             'under the existing Ember/Ada coordinator rule and permissions. Reply in the same '
@@ -244,7 +252,8 @@ def acknowledged_notice(helper, sid, prompt):
         identifier(mid)
         box = Mailbox(helper.root.parent, helper, sid)
         claim = wake_claim(box, mid)
-        if participant != box.participant or prompt != notice(box, mid, claim):
+        if participant != box.participant or (prompt != notice(box, mid, claim) and
+                                               prompt != notice(box, mid, claim, legacy=True)):
             return False
         ledger = read_json(box.path / 'account-wake-state.json', MAX_LEDGER_BYTES)
         if (ledger['schema_version'] != 1 or ledger['native_id'] != sid

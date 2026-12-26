@@ -20,6 +20,8 @@ from babel.account_bootstrap import context, local_key
 from babel.account_wake import (AuthRetry, Delivery, Mailbox, Quarantined, fingerprint,
                                 finish_rotation, locked, notice, read_json, write_json)
 from babel.core import BridgeError, identifier
+from babel.compact import encode, present
+from babel.tool_response import tool_hint
 from babel.lifecycle_dispatcher import Dispatcher
 from babel.native_lifecycle import event_key
 
@@ -170,6 +172,11 @@ class Bridge:
         if not (path/'token').exists():raise BridgeError('Native mailbox is not prepared')
         from babel.account_enrollment import ensure_enrollment
         ensure_enrollment(self.account_file)
+        from babel.reporting import with_reporting_policy
+        result = present(operation, arguments, lambda data: self._call(path, sid, operation, data))
+        return with_reporting_policy(path, result, compact=arguments.get('compact',True))
+
+    def _call(self, path, sid, operation, arguments):
         call=lambda **options:self.helper.call(path,operation,arguments,**options)
         if operation=='list_contacts' and not self.helper.legacy:
             manifest=read_json(path/'trusted-enrollment.json',4096)
@@ -181,8 +188,7 @@ class Bridge:
                 credential=path/'token',expected_digest=manifest['sha256'],**options)
             result=contact_read(call,lambda:bootstrap_state(path,sid),pending_call=pending_call)
         else:result=call()
-        from babel.reporting import with_reporting_policy
-        return with_reporting_policy(path,result)
+        return result
 
     def poll(self, sid):
         from babel.account_enrollment import ensure_enrollment
@@ -249,7 +255,11 @@ def main():
         elif args.action=='poll': result=bridge.poll(data['session_id'])
         elif args.action=='tool': result=bridge.tool(data['session_id'],data['operation'],data['arguments'])
         else: result=bridge.confirm(data['session_id'],data)
-        print(json.dumps(result))
-    except (BridgeError,Quarantined,OSError,ValueError,KeyError,RuntimeError):
+        print(encode(result))
+    except (BridgeError,Quarantined,OSError,ValueError,KeyError,RuntimeError) as error:
         # Provider payloads, private endpoint errors and credentials stay local.
+        hint=tool_hint(error) if args.action=='tool' else None
+        if hint:
+            print(encode({'error':hint}))
+            raise SystemExit(2) from None
         parser.exit(2,'Babel OpenCode integration unavailable; pending evidence retained.\n')

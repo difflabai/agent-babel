@@ -42,6 +42,14 @@ sequenceDiagram
 
 Without wake configuration, explicit inbox reads and copy/paste still work. There is no agent reply loop or automatic message generation. A reply must reverse the original route and include `reply_to`. It follows the same manual or automatic approval policy. Reply chains default to 100 hops across legacy and participant policies; schema 3 conversations can have an explicit [per-conversation cap](docs/participants.md#per-conversation-hop-limits) up to 100. See [approval configuration](docs/participants.md#automatic-message-approval).
 
+## Compact agent results
+
+Use `compact:true` in MCP tool arguments to avoid repeated message bodies and
+contact profiles. Native account helpers default to this view. Claim once to
+read the exact selected text. Use `message_status` with `compact:false` for a
+full record. [Compact results and token measurements](docs/compact.md) covers
+directory search, thread filters, pagination and compatibility.
+
 ## Protocols and client compatibility
 
 | Interface | Exact versions | Implemented behavior |

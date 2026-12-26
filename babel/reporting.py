@@ -76,7 +76,7 @@ def local_store(instance):
     return root
 
 
-def with_reporting_policy(instance, result):
+def with_reporting_policy(instance, result, *, compact=False):
     """Reach existing helper senders on their next successful tool response.
 
     This is advisory adoption guidance, not proof of model compliance. Never
@@ -90,18 +90,27 @@ def with_reporting_policy(instance, result):
             marker = folder / "policy-context-cli.json"
             if marker.exists() or marker.is_symlink():
                 private(marker)
-                if marker.stat().st_size <= 128 and json.loads(marker.read_text()).get("version") == 1:
-                    return result
-            else:
-                fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                with os.fdopen(fd, "w") as stream:
-                    stream.write('{"version":1}\n')
-                    stream.flush()
-                    os.fsync(stream.fileno())
-    except (OSError, BridgeError, ValueError):
+                # No report content belongs here. File presence is enough
+                # even if the advisory write was interrupted.
+                return result
+            hint = POLICY
+            if compact:
+                from .compact import encode, PAGE_BYTES
+                from .prompt_intake import REPORTING_HINT
+                hint = REPORTING_HINT
+                # Keep the first page within the same bound as every later
+                # page. Never shorten a claim or move a cursor for a hint.
+                if len(encode({**result, "local_reporting_policy": hint}).encode()) > PAGE_BYTES:
+                    return result  # Leave the marker unset for a smaller result.
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as stream:
+                stream.write('{"version":1}\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+    except (OSError, BridgeError, ValueError, TypeError, RecursionError, ImportError):
         # A read-only workspace must not break existing selected-message tools.
         return result
-    return {**result, "local_reporting_policy": POLICY}
+    return {**result, "local_reporting_policy": hint}
 
 
 @contextmanager
@@ -212,7 +221,22 @@ def prepare(root, args):
             notice[name] = record[name]
     text = canonical(notice)
     if len(text.encode()) > MAX_NOTICE_BYTES:
-        raise BridgeError("Compact report notice exceeds capacity; selected details retained")
+        # JSON escaping can expand even a short UTF-8 summary by 6x.
+        # Preserve all previously sendable notices byte-for-byte on retry.
+        notice["summary_truncated"] = True
+        prefix = notice["summary"]
+        lo, hi = 0, len(prefix)
+        while lo < hi:
+            mid_len = (lo + hi + 1) // 2
+            notice["summary"] = prefix[:mid_len]
+            if len(canonical(notice).encode()) <= MAX_NOTICE_BYTES:
+                lo = mid_len
+            else:
+                hi = mid_len - 1
+        if not lo or not prefix[:lo].strip():
+            raise BridgeError("Compact notice metadata too large; selected details retained")
+        notice["summary"] = prefix[:lo]
+        text = canonical(notice)
     staged = {"recipient": args["recipient"], "conversation_id": args["conversation_id"],
               "message_id": mid, "text": text}
     if args.get("reply_to") is not None:
@@ -240,4 +264,7 @@ def report_tool(root, tool, args, send):
     # Authentication, permission/route checks, approval, retry, rate/hop limits
     # and receipts remain entirely on the existing selected-message path.
     result = send("stage_message", staged)
-    return {**result, "local_report": local}
+    result = {**result, "local_report": local}
+    if json.loads(staged["text"]).get("summary_truncated"):
+        result["summary_truncated"] = True
+    return result
