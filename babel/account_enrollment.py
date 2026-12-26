@@ -40,6 +40,7 @@ BATCH = 4
 MAX_RECORDS = 32768
 IDLE = 86400
 SCAN_DELAY = 20
+RESCAN = 'rescan.pending'
 PASS_SECONDS = 45
 SSH_SECONDS = 10
 SSH = ('/usr/bin/ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
@@ -433,7 +434,7 @@ class Drainer:
         db.commit()
         return groups
 
-    def run(self):
+    def run(self, *, deadline=None, budget=BATCH):
         if not self.config.enabled:
             return {'state': 'disabled'}
         self.config.prepare_state()
@@ -445,7 +446,7 @@ class Drainer:
             self.update(db, 'high_water', now)
             if now < float(self.setting(db, 'transport_retry_at')):
                 return {'state': 'backoff', **self.counts}
-            end = self.monotonic() + PASS_SECONDS
+            end = self.monotonic() + PASS_SECONDS if deadline is None else deadline
             groups = self.scan(db, end - SSH_SECONDS)
             groups.sort(key=lambda g: g[0]['folder'])
             submit_cursor = self.setting(db, 'submit_cursor', '')
@@ -458,10 +459,10 @@ class Drainer:
             attempted, transport_retry, considered = 0, 0, set()
             # One event per session per round; a denied/old session cannot own
             # the batch. Its following events wait behind that exact head.
-            while groups and attempted < BATCH and self.monotonic() < end:
+            while groups and attempted < budget and self.monotonic() < end:
                 next_round = []
                 for group in groups:
-                    if attempted >= BATCH or self.monotonic() >= end:
+                    if attempted >= budget or self.monotonic() >= end:
                         break
                     item, rest = group[0], group[1:]
                     request, folder = item['request'], item['folder']
@@ -532,12 +533,41 @@ class Drainer:
                     break
                 self.update(db, 'cursor', folder)
             db.commit()
-            result = {'schema_version': 1, 'state': 'drained', 'next_scan_at': self.clock() + SCAN_DELAY,
+            # A full batch can leave eligible work behind. Let the next
+            # ordinary receiver poll pick it up without the empty-scan delay.
+            delay = 0 if attempted == budget else SCAN_DELAY
+            result = {'schema_version': 1, 'state': 'drained', 'next_scan_at': self.clock() + delay,
                       'transport_retry_at': transport_retry, **self.counts}
             atomic(self.config.state / 'status.json', canonical(result) + '\n')
             return result
         finally:
             db.close()
+
+    def run_scheduled(self, fd):
+        """Coalesce overlapping hooks into one extra scan within the original limits."""
+        pending = self.config.state / RESCAN
+        deadline = self.monotonic() + PASS_SECONDS
+        budget = BATCH
+        for scan in range(2):
+            # The event itself was durably published before the scheduling hint.
+            # Only the singleton consumes hints, immediately before scanning.
+            pending.unlink(missing_ok=True)
+            try:
+                result = self.run(deadline=deadline, budget=budget)
+            finally:
+                # Release before checking the marker. A hook arriving after
+                # this point can start a successor even if we see no marker.
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            if (scan or result['state'] != 'drained' or result['transport_retry_at']
+                    or not pending.exists() or self.monotonic() + SSH_SECONDS >= deadline):
+                return
+            budget -= result['accepted'] + result['rejected']
+            if budget <= 0:
+                return
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return  # Another scheduler already owns the next pass.
 
 
 def ensure_enrollment(account_file, *, fresh=False):
@@ -549,12 +579,22 @@ def ensure_enrollment(account_file, *, fresh=False):
             return False
         config.prepare_state()
         status = config.state / 'status.json'
+        pending = config.state / RESCAN
         if status.exists() or status.is_symlink():
             data = read_json(status)
             now = time.time()
             # New real work may bypass empty-scan delay, never SSH failure backoff.
-            if data.get('transport_retry_at', 0) > now or (not fresh and data.get('next_scan_at', 0) > now):
+            if data.get('transport_retry_at', 0) > now or (
+                    not fresh and data.get('next_scan_at', 0) > now and not pending.exists()):
                 return False
+        if fresh:
+            # Publish before trying the nonblocking lock. A running worker
+            # may already have scanned this event's folder. No hook waits for
+            # it, and a burst of hooks needs only one empty, private marker.
+            try:
+                os.close(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+            except FileExistsError:
+                pass
         lock = config.state / 'run.lock'
         if lock.exists() or lock.is_symlink():
             private(lock)
@@ -594,7 +634,7 @@ def main():
         # A caller cannot name another process's lock descriptor. The inherited
         # descriptor keeps the singleton held after the native scheduler exits.
         fcntl.flock(args.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        Drainer(config).run()
+        Drainer(config).run_scheduled(args.lock_fd)
     except (BridgeError, OSError, ValueError, TypeError, sqlite3.Error, BlockingIOError):
         return  # No remote/private errors or evidence content enters model context.
 
