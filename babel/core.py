@@ -158,6 +158,25 @@ class Store:
         from .registry import synchronize
         synchronize(self,policy)
 
+    def try_session_cleanup(self):
+        """Best-effort idle sweep on the accept thread. Requests still check leases."""
+        if not self.sessions or not self.lock.acquire(blocking=False):
+            return
+        try:
+            # Only change this connection's busy handler while we hold its lock.
+            timeout = self.db.execute('PRAGMA busy_timeout').fetchone()[0]
+            try:
+                self.db.execute('PRAGMA busy_timeout=0')
+                self.sessions.cleanup()
+            except sqlite3.OperationalError as exc:
+                # Python 3.10 does not expose sqlite_errorcode.
+                if str(exc) not in ('database is locked', 'database table is locked'):
+                    raise
+            finally:
+                self.db.execute(f'PRAGMA busy_timeout={timeout}')
+        finally:
+            self.lock.release()
+
     def authorize_operator_message(self, message_id):
         with self.lock: row=self._row(message_id)
         if row["conversation_id"] is not None:

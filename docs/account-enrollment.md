@@ -33,6 +33,14 @@ configured SSH operator connection with batch public-key authentication and
 strict host-key checking. No additional systemd service or timer is installed.
 Native hooks do not wait for the network.
 
+If a hook publishes work during an enrollment scan, it leaves one empty
+`account-enrollment/rescan.pending` marker before trying the worker lock.
+The worker can scan once more, sharing the original four-submission limit and
+45-second deadline. Work that arrives during that second scan, or fills the
+batch, can be picked up on the next receiver poll without waiting for the
+20-second idle delay. Transport backoff still takes precedence. The marker
+contains no metadata and cannot create a session or establish acceptance.
+
 Set `enabled` to `false` to stop new submissions. The bounded worker rechecks
 that owner setting before each request. Local counts and retry timing live in
 `account-enrollment/status.json` under the account configuration directory;

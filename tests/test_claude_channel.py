@@ -31,6 +31,8 @@ CLAUDE = "fixture.claude.worker_01"
 SECOND = "fixture.claude.worker_02"
 TOKENS = {pid: "public-synthetic-credential-" + str(i).zfill(12)
           for i, pid in enumerate((EMBER, ADA, CLAUDE, SECOND))}
+# Policy reloads preserve each fixture identity, even across a second boundary.
+ACTIVATED_AT = int(time.time()) - 60
 
 
 def config():
@@ -38,7 +40,7 @@ def config():
     for pid, token in TOKENS.items():
         owner, client, session = pid.split(".")
         participants[pid] = {"owner": owner, "client": client, "session": session, "state": "active",
-            "accepted": True, "activated_at": int(time.time()) - 60, "expires": None,
+            "accepted": True, "activated_at": ACTIVATED_AT, "expires": None,
             "sha256": hashlib.sha256(token.encode()).hexdigest()}
     conversations = {}
     for worker in (CLAUDE, SECOND):

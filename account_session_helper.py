@@ -12,13 +12,11 @@ import os
 from pathlib import Path
 import pwd
 import secrets
-import ssl
 import stat
 import sys
 import tempfile
 import threading
 from urllib.error import HTTPError
-from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
 from babel.account_bootstrap import context, local_key, PEERS, NATIVE
 from babel.core import BridgeError
 
@@ -26,17 +24,20 @@ BASE='https://babel.255bits.com/mcp/v1'
 TOOLS=frozenset(('list_contacts','stage_message','receive_messages','claim_message','acknowledge_message','message_status','bridge_history','stage_report','read_report'))
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self,*args,**kwargs):return None
-
-
 _http=threading.local()
 
 
 def http_opener():
+    # Native lifecycle hooks prepare local metadata without making a request.
+    # Avoid loading the TLS and HTTP client stack on every tool-use hook.
+    import ssl
+    from urllib.request import build_opener, HTTPRedirectHandler, HTTPSHandler
+
     # Receivers poll for weeks. Loading the CA bundle for every request costs
     # more CPU than the request itself, so keep one opener per thread.
     if not hasattr(_http,'opener'):
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self,*args,**kwargs):return None
         _http.opener=build_opener(NoRedirect(),HTTPSHandler(context=ssl.create_default_context()))
     return _http.opener
 
@@ -265,6 +266,7 @@ class Helper:
         token=credential.read_text().strip()
         if expected_digest is not None and hashlib.sha256(token.encode()).hexdigest()!=expected_digest:
             raise BridgeError('Pinned session credential changed',403)
+        from urllib.request import Request
         data={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':tool,'arguments':args}}
         req=Request(BASE,data=json.dumps(data).encode(),headers={'Authorization':'Bearer '+token,
             'Content-Type':'application/json','Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})

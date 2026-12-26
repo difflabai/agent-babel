@@ -21,6 +21,15 @@ AUTOMATIC_CLIENTS = frozenset(('codex','claude','cursor','opencode'))
 NATIVE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_:-]{7,127}\Z')
 SHA = re.compile(r'[a-f0-9]{64}\Z')
 
+# Read the lease, account revocation and rollback fence in the same snapshot.
+# Projection uses this in bulk, while a live use still checks the selected ID.
+LEASE_STATE = """
+    SELECT s.*, r.revoked AS realm_revoked, c.high_water AS clock_anchor
+      FROM trusted_sessions s
+      LEFT JOIN trusted_session_realms r ON r.peer=s.peer
+      LEFT JOIN trusted_session_clock c ON c.singleton=1
+"""
+
 
 def load_accounts(path):
     path = Path(path)
@@ -115,9 +124,12 @@ class SessionLeases:
         return now
 
     def _account(self, peer, client):
-        entry = self.config['accounts'].get(peer)
         realm = self.store.db.execute('SELECT revoked FROM trusted_session_realms WHERE peer=?', (peer,)).fetchone()
-        if (not entry or not entry['enabled'] or not realm or realm['revoked']
+        self._check_account(peer, client, realm['revoked'] if realm else None)
+
+    def _check_account(self, peer, client, revoked):
+        entry = self.config['accounts'].get(peer)
+        if (not entry or not entry['enabled'] or revoked != 0
                 or client not in entry['clients']):
             raise BridgeError('Trusted account or client is unavailable', 403)
 
@@ -144,18 +156,19 @@ class SessionLeases:
 
     def assert_active(self, participant, generation=None):
         with self.store.lock:
-            row = self.row(participant)
-            if not row:
-                return
-            self._account(row['peer'], row['client'])
-            anchor = self.store.db.execute('SELECT high_water FROM trusted_session_clock').fetchone()
-            now = self.clock()
-            if anchor and now < anchor['high_water']:
-                raise BridgeError('Session clock moved backwards', 503)
-            if row['state'] != 'active' or now >= row['deadline']:
-                raise BridgeError('Session idle lease expired or revoked', 403)
-            if generation is not None and row['generation'] != generation:
-                raise BridgeError('Session credential generation changed', 403)
+            row = self.store.db.execute(LEASE_STATE + ' WHERE s.participant=?', (participant,)).fetchone()
+            if row:
+                self._check_active(row, generation)
+
+    def _check_active(self, row, generation=None):
+        self._check_account(row['peer'], row['client'], row['realm_revoked'])
+        now = self.clock()
+        if row['clock_anchor'] is not None and now < row['clock_anchor']:
+            raise BridgeError('Session clock moved backwards', 503)
+        if row['state'] != 'active' or now >= row['deadline']:
+            raise BridgeError('Session idle lease expired or revoked', 403)
+        if generation is not None and row['generation'] != generation:
+            raise BridgeError('Session credential generation changed', 403)
 
     def _capacity(self, base, pid):
         active = self.store.db.execute("SELECT participant FROM trusted_sessions WHERE state='active'").fetchall()
@@ -404,13 +417,16 @@ class SessionLeases:
         for pid in getattr(base, 'session_dynamic_roles', ()):
             policy.participants.pop(pid,None); policy.agents.pop(pid,None); policy.credential_digests.pop(pid,None)
             if hasattr(policy,'static_digests'): policy.static_digests.pop(pid,None)
-        for cid in getattr(base,'session_conversations', ()):
+        previous = getattr(base, 'session_conversations', frozenset())
+        for cid in previous:
             policy.conversations.pop(cid,None)
-            policy.routes={r for r in policy.routes if r[0]!=cid}
+        if previous:
+            policy.routes = {route for route in policy.routes if route[0] not in previous}
         policy.session_generations={}; policy.session_dynamic_roles=set(); policy.session_conversations=set(); policy.session_leases=self
         policy.session_adopted_originals=dict(getattr(base,'session_adopted_originals',{}))
         with self.store.lock:
-            rows=self.store.db.execute("SELECT * FROM trusted_sessions WHERE profile='existing_grants' OR state='active' ORDER BY participant").fetchall()
+            rows = self.store.db.execute(LEASE_STATE +
+                " WHERE s.profile='existing_grants' OR s.state='active' ORDER BY s.participant").fetchall()
             for raw in rows:
                 row=dict(raw); pid,cid=row['participant'],row['conversation']
                 if row['profile']=='existing_grants':
@@ -427,7 +443,7 @@ class SessionLeases:
                         policy.session_generations[pid]=row['generation']
                     continue
                 if not clock_valid:continue
-                try:self.assert_active(pid)
+                try:self._check_active(row)
                 except BridgeError:continue
                 if not base.owners.get('bits255',{}).get('enabled'):
                     continue
