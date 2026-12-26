@@ -114,6 +114,12 @@ def main():
             if not isinstance(data, dict):
                 raise ValueError('Invalid Codex hook input')
             return codex_hook(raw, data, deadline)
+        # Claude streams display deltas. Only the final one can complete
+        # work. Avoid loading the lifecycle/database stack for each chunk.
+        if (isinstance(data, dict) and data.get('hook_event_name') == 'MessageDisplay'
+                and data.get('final') is not True):
+            print('{}')
+            return
         if isinstance(data, dict) and data.get('hook_event_name') == 'UserPromptSubmit':
             from babel.prompt_intake import submit, REPORTING_HINT
             result = submit(options['--account-file'], data)

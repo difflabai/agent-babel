@@ -116,3 +116,10 @@ session ID and requires an enabled transport on the owning host. It checks
 existing contacts first. Only a bootstrap digest may be submitted. Setup,
 tool reads and retries never count as work or resume an expired lease. Hooks
 and automatic wake still require their own native review.
+
+Explicit setup shares the native startup journal. A prompt can arrive before
+setup on an already-running CLI. A prompt journal with no prior credential or
+admission evidence is safe to initialize. Missing credentials in a previously
+prepared mailbox still require review. The original observation and receipt
+survive retries and enable later real turns to renew the lease. Setup never
+submits a turn by itself.

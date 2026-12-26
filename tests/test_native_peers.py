@@ -145,3 +145,82 @@ class NativePeers(unittest.TestCase):
             helper.connect(self.account, 'codex')
         submit.assert_called_once()
         verify.assert_not_called()
+
+    def test_explicit_setup_after_a_prompt_preserves_proof_and_unlocks_later_turns(self):
+        from babel.lifecycle_dispatcher import Dispatcher
+        from tests.account_client_fixture import TURN, TURN2
+        config = enrollment.Configuration(self.account)
+        hook = Dispatcher(helper.Helper(config.instances, config.peer))
+        submitted = []
+
+        def operator(peer, request, **options):
+            submitted.append((request['client'], request['kind']))
+            key = local_key(peer, request)
+            return dict(state='active', generation=1, deadline=time.time()+3600,
+                        participant='bits255.'+request['client']+'.auto_'+key,
+                        conversation='report_auto_'+key+'_ember')
+
+        def prompt(turn):
+            return {'hook_event_name':'UserPromptSubmit', 'session_id':SID, 'turn_id':turn,
+                    'prompt':'Finish the fixture.'}
+
+        with patch.object(enrollment.SSHTransport, 'submit', side_effect=operator), \
+                patch.object(helper.Helper, 'call', return_value={'contacts':[{'recipient':'bits255.dots.ada_20261002'}]}):
+            # A running CLI can receive its first hook after it has already started.
+            with self.assertRaisesRegex(BridgeError, 'bootstrap first'):
+                hook.dispatch('codex', prompt(TURN))
+            hook.dispatch('claude', prompt(TURN))
+            for client in ('codex', 'claude'):
+                self.assertTrue(helper.connect(self.account, client)['verified'])
+                spool = hook.helper.path(cli_context(client)) / 'lifecycle-events'
+                event, = spool.glob('*.json')
+                original = event.read_bytes()
+                self.assertEqual(event.with_suffix('.receipt').read_text().strip(),
+                                 enrollment.digest(json.loads(original)))
+                hook.dispatch(client, {'hook_event_name':'SessionStart','session_id':SID,'source':'startup'})
+                self.assertEqual(event.read_bytes(), original)
+            hook.dispatch('codex', prompt(TURN2))
+            hook.dispatch('claude', {'hook_event_name':'MessageDisplay','session_id':SID,'turn_id':TURN,
+                                     'final':True})
+            result = enrollment.Drainer(config).run()
+            self.assertEqual((result['accepted'],result['receipts'],result['invalid']), (2,2,0))
+            self.assertCountEqual(submitted, [(c,k) for c in ('codex','claude') for k in ('bootstrap','turn')])
+
+    def test_ambiguous_enrollment_reuses_the_same_request_and_does_not_rotate(self):
+        from urllib.error import HTTPError
+        with patch.object(enrollment.SSHTransport, 'submit', side_effect=enrollment.TransportUnavailable) as submit, \
+                patch.object(helper.Helper,'call', side_effect=HTTPError('fixture',401,'synthetic',{},None)):
+            for _ in range(2):
+                with self.assertRaises(BridgeError):
+                    helper.connect(self.account,'codex')
+        self.assertEqual(submit.call_count,2)
+        self.assertEqual(submit.call_args_list[0],submit.call_args_list[1])
+        self.assertFalse(list(self.root.rglob('*.receipt')))
+        self.assertFalse(list(self.root.rglob('resume-token')))
+
+    def test_setup_preserves_lost_credential_and_unknown_partial_state(self):
+        config = enrollment.Configuration(self.account)
+        folder = helper.Helper(config.instances,config.peer).path(cli_context('codex'),create=True)
+        old = folder/'trusted-enrollment.json'
+        self.write(old,{'preserve':True})
+        with patch.object(enrollment.SSHTransport,'submit') as submit, self.assertRaises(BridgeError):
+            helper.connect(self.account,'codex')
+        submit.assert_not_called()
+        self.assertFalse((folder/'token').exists())
+        self.assertEqual(json.loads(old.read_text()), {'preserve':True})
+
+    def test_streamed_claude_delta_skips_the_lifecycle_worker(self):
+        import contextlib
+        import io
+        import sys
+        import account_lifecycle_hook
+        data = json.dumps({'hook_event_name':'MessageDisplay','session_id':SID,'final':False,
+                           'delta':'private display content'}).encode()
+        out = io.StringIO()
+        args = ['hook', '--client','claude','--account-file',str(self.account)]
+        with patch.object(sys,'argv',args), patch.object(sys,'stdin',SimpleNamespace(buffer=io.BytesIO(data))), \
+                patch('babel.lifecycle_dispatcher.main',side_effect=AssertionError('slow path')), \
+                contextlib.redirect_stdout(out):
+            account_lifecycle_hook.main()
+        self.assertEqual(json.loads(out.getvalue()), {})
+        self.assertFalse((self.root/'automatic-instances').exists())

@@ -14,7 +14,7 @@ import sqlite3
 import sys
 import time
 from account_session_helper import Helper, private, save, bind_reviewed
-from babel.account_bootstrap import local_key
+from babel.account_bootstrap import cli_context, local_key
 from babel.native_lifecycle import parse, event_key
 from babel.core import BridgeError
 from babel import prompt_intake
@@ -124,6 +124,14 @@ class Dispatcher:
             from babel.account_wake import acknowledged_notice
             if acknowledged_notice(self.helper, item['native_id'], data['prompt']):
                 return {'status': 'already_acknowledged'}
+        return self._record(client, item)
+
+    def prepare_cli(self, client):
+        """Explicitly connect a running CLI. No synthetic hook, turn or resume."""
+        ctx = cli_context(client)
+        return self._record(client, {'phase': 'start', 'native_id': ctx['native_id'], 'source': 'cli'})
+
+    def _record(self, client, item):
         observed_order = prompt_intake.observation(self.clock) if client == 'claude' else None
         if client == 'claude' and item['phase'] == 'prompt':
             return prompt_intake.record(self.helper.root, self.helper.peer, item, observed_order)
@@ -132,6 +140,8 @@ class Dispatcher:
         # Optional reviewed mapping is shared with helper tool calls. No mapping
         # means a distinct new context; no other account/instance is auto-adopted.
         bind_reviewed(self.helper,self.helper.root.parent,ctx)
+        if item.get('source') == 'cli' and self.helper.legacy:
+            raise BridgeError('Reviewed legacy operator mapping required')
         path = self.helper.path(ctx, create=True)
         fd = os.open(path/'lifecycle.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
         try:
@@ -212,6 +222,16 @@ class Dispatcher:
                     token = path/'token'
                     if not token.exists():
                         if kind != 'bootstrap': raise BridgeError('Native session needs bootstrap first')
+                        if item['source'] == 'cli':
+                            # A prompt can precede installation or startup. Only
+                            # initialize a pristine journal, never repair a lost
+                            # credential or discard evidence of earlier admission.
+                            allowed = {'lock','lifecycle.lock','lifecycle.sqlite3','lifecycle.sqlite3-journal',
+                                       'lifecycle-events','prompt-events','reporting-policy-v1'}
+                            if (any(p.name not in allowed for p in path.iterdir())
+                                    or any((path/'lifecycle-events').iterdir())
+                                    or db.execute('SELECT 1 FROM events LIMIT 1').fetchone()):
+                                raise BridgeError('Preserve incomplete native session for review')
                         save(token,self.helper.token_factory()+'\n')
                     _,_,request = self.helper.prepare(ctx,eid if kind=='resume' else None)
                     candidate=path/'resume-token'

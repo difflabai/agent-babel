@@ -4,10 +4,21 @@ import unittest
 from unittest.mock import patch
 
 from babel.core import BridgeError
-from laptop_session_helper import submit
+from laptop_session_helper import current_session, submit
 
 
 class LaptopOperatorTests(unittest.TestCase):
+    def test_current_cli_is_unambiguous_and_never_takes_an_id_from_arguments(self):
+        codex = '10000000-0000-4000-8000-000000000001'
+        claude = '10000000-0000-4000-8000-000000000002'
+        env = dict(CODEX_THREAD_ID=codex, CLAUDE_CODE_SESSION_ID=claude)
+        for invalid in ({},env,{'CLAUDE_CODE_SESSION_ID':'invalid'}):
+            with self.assertRaises(BridgeError):
+                current_session(None, invalid)
+        self.assertEqual(current_session('codex', env)['native_id'], codex)
+        self.assertEqual(current_session('claude', env)['native_id'], claude)
+        self.assertEqual(current_session(None, {'CLAUDE_CODE_SESSION_ID':claude})['client'], 'claude')
+
     def test_fixed_peer_digest_only_request_over_verified_ssh(self):
         request={'schema_version':2,'client':'codex','native_id':'10000000-0000-4000-8000-000000000001',
                  'sha256':'1'*64,'event_id':'bootstrap:fixture-native-01','kind':'bootstrap'}

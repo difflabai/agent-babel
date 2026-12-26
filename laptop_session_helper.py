@@ -9,14 +9,25 @@ import socket
 import subprocess
 from urllib.error import HTTPError
 
-from account_session_helper import Helper, TOOLS, private, bind_reviewed
-from babel.account_bootstrap import context
+from account_session_helper import Helper, TOOLS, private, bind_reviewed, connect
+from babel.account_bootstrap import cli_context
+from babel.account_enrollment import TRANSPORT_FILE
 from babel.core import BridgeError
 from babel.compact import encode, present
 from babel.tool_response import tool_hint
 
 PEER = 'ntc@laptop'
 OPERATOR = 'root@159.195.17.119'
+
+
+def current_session(client, env):
+    if client is None:
+        matches = [name for name, key in (('codex','CODEX_THREAD_ID'),('claude','CLAUDE_CODE_SESSION_ID'))
+                   if env.get(key)]
+        if len(matches) != 1:
+            raise BridgeError('Select the current native client')
+        client = matches[0]
+    return cli_context(client, env=env)
 
 
 def submit(request, runner=subprocess.run):
@@ -40,6 +51,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('setup', 'check', 'tool'))
+    parser.add_argument('--client', choices=('codex','claude'), help='Select the current CLI in a nested session')
     parser.add_argument('--tool', choices=sorted(TOOLS))
     args = parser.parse_args()
     try:
@@ -47,10 +59,15 @@ def main():
         private(config)
         if config.stat().st_size > 4096 or json.loads(config.read_text()) != {'schema_version': 1, 'peer': PEER}:
             raise BridgeError('Invalid laptop account configuration')
-        ctx = context('codex')
+        ctx = current_session(args.client, os.environ)
         helper = Helper(config.parent/'automatic-instances', PEER)
         bind_reviewed(helper, config.parent, ctx)
-        if args.action == 'setup':
+        transport = config.parent / TRANSPORT_FILE
+        if args.action == 'setup' and (transport.exists() or transport.is_symlink()):
+            # Respect explicit opt-out. Keep the original operator path only
+            # for installations that predate account enrollment.
+            result = connect(config, ctx['client'])
+        elif args.action == 'setup':
             path, credential, request = helper.prepare(ctx)
             try:
                 result = helper.verify(path, credential)
@@ -73,6 +90,8 @@ def main():
                     raise BridgeError('Tool input too large')
                 result = present(args.tool, json.loads(raw or b'{}'),
                                  lambda data: helper.call(path, args.tool, data))
+        if args.action in ('setup','check'):
+            result = {'verified':result['verified'], **present('list_contacts', {}, lambda _: result)}
         print(encode(result))
         return 0
     except (BridgeError, OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError) as error:
