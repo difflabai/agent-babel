@@ -275,6 +275,25 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(len(responses[1]["result"]["tools"]), 7)
         self.assertEqual(result.stderr, "")
 
+    def test_stdio_compact_draft_keeps_exact_full_read_in_one_frame(self):
+        mid = "stdio-compact-123"
+        text = "🪶\nSelected Unicode 単語" * 40
+        def frame(i, tool, **args):
+            return {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                    "params": {"name": tool, "arguments": {"message_id": mid, **args}}}
+        frames = [frame(1, "stage_message", recipient="grokbot", text=text, compact=True),
+                  frame(2, "message_status", compact=True), frame(3, "message_status")]
+        with tempfile.TemporaryDirectory(dir=ROOT, prefix=".test-stdio-") as folder:
+            result = subprocess.run([sys.executable, str(ROOT / "mcp_server.py"), "mcp", "--agent", "ada"],
+                cwd=ROOT, input="".join(json.dumps(f, ensure_ascii=False) + "\n" for f in frames),
+                text=True, capture_output=True, timeout=8, check=True, env={**os.environ, "BABEL_DATA_DIR": folder})
+        sent, status, full = [json.loads(json.loads(line)["result"]["content"][0]["text"])["message"]
+                              for line in result.stdout.splitlines()]
+        self.assertNotIn("text", sent)
+        self.assertEqual(status, {"id": mid, "status": "draft"})
+        self.assertEqual(full["text"], text)
+        self.assertEqual(result.stderr, "")
+
 class HTTPTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -334,6 +353,19 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(status, 202); self.assertEqual(body, b"")
         self.assertEqual(self.request("/mcp/ada")[0], 405)
         self.assertEqual(self.request("/mcp/ada", method="DELETE")[0], 405)
+
+    def test_trusted_compact_view_does_not_trim_operator_history(self):
+        mid = "http-compact-operator"
+        body = "selected text 📚" * 100
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "stage_message",
+               "arguments": {"recipient": "grokbot", "message_id": mid, "text": body, "compact": True}}}
+        code, data, _ = self.request("/mcp/ada", rpc, {"Accept": "application/json, text/event-stream"})
+        self.assertEqual(code, 200)
+        staged = json.loads(json.loads(data)["result"]["content"][0]["text"])["message"]
+        self.assertEqual(staged["id"], mid)
+        self.assertNotIn("text", staged)
+        history = json.loads(self.request("/api/history")[1])["messages"]
+        self.assertEqual(next(row["text"] for row in history if row["id"] == mid), body)
 
     def test_manual_ui_flow_round_trip_both_directions(self):
         csrf = json.loads(self.request("/api/session")[1])["csrf"]

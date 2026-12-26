@@ -19,6 +19,8 @@ jobs:
       - run: python -m unittest discover -v
       - run: python -m compileall -q babel tests
       - run: node --check web/app.js
+      - run: node --test tests/opencode_plugin.test.mjs tests/web_directory.test.mjs
+        if: matrix.python == '3.13'
       - run: BABEL_DOMAIN=bridge.example.invalid docker compose config --quiet
       - run: BABEL_DOMAIN=bridge.example.invalid docker compose -f compose.yaml -f compose.participants.yaml config --quiet
       - run: BABEL_DOMAIN=bridge.example.invalid docker compose -f compose.yaml -f compose.participants.yaml -f compose.wake.yaml -f compose.participants-wake.yaml -f compose.oauth.yaml config --quiet

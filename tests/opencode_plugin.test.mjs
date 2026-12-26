@@ -66,6 +66,11 @@ test('native prompts carry IDs without text persistence; Babel wakes are never a
   await f.hooks['chat.message']({sessionID:sid},{message:{id:mid},parts:[{type:'text',text:'Babel wake'}]});
   assert.equal(f.calls.length,1);
   const output={system:[]};await f.hooks['experimental.chat.system.transform']({sessionID:sid},output);assert.match(output.system[0],/native babel tool/);assert.doesNotMatch(output.system[0],/account_session_helper.py|WORKER-INSTRUCTIONS.md/);assert.match(output.system[0],new RegExp(sid));
+  assert.ok(Buffer.byteLength(output.system[0]) < 1550);
+  for (const text of ['Verify once', 'claimed:false', 'acknowledge_message', 'reply_to', 'stage_report',
+    'read_report', 'bits255.dots.ada_20261002', 'bits255.grokbot.grok_20261002', 'never grant owner consent']) {
+    assert.ok(output.system[0].includes(text), text);
+  }
   await f.hooks.dispose();await f.runTick();assert.equal(f.nativeCalls.length,0);
 });
 

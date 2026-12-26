@@ -215,31 +215,72 @@ class CompactTests(unittest.TestCase):
         self.assertNotIn(GUEST, encode(public))
         self.assertNotIn("stage_report", encode(public))
 
-    def test_legacy_and_modern_http_and_preference(self):
+    def gateway_call(self):
         gateway = Gateway(0, self.policy, "https://bridge.example.com", store=self.store)
         thread = threading.Thread(target=gateway.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(gateway.server_close)
         self.addCleanup(gateway.shutdown)
+        opener = build_opener(ProxyHandler({}))
+
+        def call(role, modern, tool, args, meta=None):
+            meta = dict(meta or {})
+            headers = {"Host": "bridge.example.com", "X-Forwarded-Proto": "https",
+                       "Authorization": "Bearer " + TOKENS[role], "Content-Type": "application/json",
+                       "Accept": "application/json, text/event-stream"}
+            if modern:
+                meta.update({mcp2.PREFIX + "protocolVersion": mcp2.VERSION, mcp2.PREFIX + "clientCapabilities": {}})
+                headers.update({"MCP-Protocol-Version": mcp2.VERSION, "Mcp-Method": "tools/call", "Mcp-Name": tool})
+            req = Request(f"http://127.0.0.1:{gateway.port}/mcp" + ("" if modern else "/v1"),
+                          data=encode(rpc(tool, args, meta)).encode(), headers=headers)
+            with opener.open(req, timeout=4) as response:
+                result = json.load(response)["result"]
+            self.assertFalse(result["isError"], result)
+            return json.loads(result["content"][0]["text"])
+        return call
+
+    def test_legacy_and_modern_http_and_preference(self):
+        call = self.gateway_call()
         self.send()
         for modern in (False, True):
             for meta, args, full in (({}, {}, True), ({PREFERENCE: True}, {}, False),
                                      ({PREFERENCE: True}, {"compact": False}, True), ({}, {"compact": True}, False)):
-                headers = {"Host": "bridge.example.com", "X-Forwarded-Proto": "https",
-                           "Authorization": "Bearer " + TOKENS[GUEST], "Content-Type": "application/json",
-                           "Accept": "application/json, text/event-stream"}
-                if modern:
-                    meta.update({mcp2.PREFIX + "protocolVersion": mcp2.VERSION, mcp2.PREFIX + "clientCapabilities": {}})
-                    headers.update({"MCP-Protocol-Version": mcp2.VERSION, "Mcp-Method": "tools/call",
-                                    "Mcp-Name": "receive_messages"})
-                req = Request(f"http://127.0.0.1:{gateway.port}/mcp" + ("" if modern else "/v1"),
-                              data=encode(rpc("receive_messages", args, meta)).encode(), headers=headers)
-                with build_opener(ProxyHandler({})).open(req, timeout=3) as response:
-                    result = json.load(response)["result"]
-                row = json.loads(result["content"][0]["text"])["messages"][0]
+                row = call(GUEST, modern, "receive_messages", args, meta)["messages"][0]
                 self.assertEqual("text" in row, full)
                 self.assertEqual(row["id"], MID)
+
+    def test_each_gateway_can_send_to_the_other_without_echoing_the_body(self):
+        call = self.gateway_call()
+        for modern in (True, False):
+            def sender(tool, **args):
+                return call(DOT, modern, tool, {"compact": True, **args})
+
+            def reader(tool, **args):
+                return call(GUEST, not modern, tool, args, {PREFERENCE: True})
+
+            mid = MID + str(modern)
+            body = "🪶" * (MAX_TEXT_BYTES // 4)
+            contact, = sender("list_contacts", query="guestalias")["contacts"]
+            send = dict(recipient=contact["send_to"], message_id=mid, text=body)
+            staged = sender("stage_message", **send)
+            self.assertEqual(staged["message"]["conversation_id"], CID)
+            self.assertTrue(sender("stage_message", **send)["duplicate"])
+            inbox, = reader("receive_messages")["messages"]
+            self.assertEqual(inbox["id"], mid)
+            lease = dict(message_id=mid, claim_id="gateway-claim-" + str(modern))
+            claim = reader("claim_message", **lease)
+            self.assertEqual(claim["message"]["text"], body)
+            self.assertEqual(claim["message"]["source"], DOT)
+            receipt = reader("acknowledge_message", **lease)
+            status = sender("message_status", message_id=mid)
+            self.assertEqual(status["message"]["acknowledged"], receipt["message"]["acknowledged"])
+            history, = sender("bridge_history", root_id=mid)["messages"]
+            self.assertTrue(history["truncated"])
+            self.assertEqual(history["id"], mid)
+            for part in (staged, inbox, receipt, status, history):
+                self.assertNotIn("text", part.get("message", part))
+            self.assertEqual(reader("message_status", message_id=mid, compact=False)["message"]["text"], body)
 
     def test_claude_client_preserves_metadata_and_never_retries(self):
         client = BabelClient(Mock(headers=lambda: {}))
