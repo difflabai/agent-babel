@@ -17,8 +17,8 @@ def synchronize(store, policy):
                 raise BridgeError("OAuth principal and instance bindings cannot be recycled or reassigned")
             store.db.execute("INSERT OR IGNORE INTO oauth_bindings VALUES(?,?)",(fingerprint,pid))
         for pid, entry in policy.participants.items():
-            leased=store.trusted_session_row(pid)
             if pid in getattr(policy,"session_dynamic_roles",()):continue
+            leased=store.trusted_session_row(pid)
             if leased and entry['state']=='active':continue
             if leased and entry['state'] in ('closed','revoked'):
                 store.db.execute("UPDATE trusted_sessions SET state='revoked',generation=generation+1 WHERE participant=? AND state!='revoked'",(pid,))

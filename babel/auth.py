@@ -170,6 +170,15 @@ class ScopedStore:
         self.authorization_digest=self.policy.agents.get(role,(None,))[0] if self.policy else None
         if self.policy: store.sync_policy(self.policy)
 
+    @classmethod
+    def from_authenticated(cls, store, role, policy):
+        """Pin the gateway's validated identity until guard() checks it at use."""
+        fingerprint, recipients = policy.agents[role]
+        scoped = cls(store, role, recipients)
+        scoped.policy = policy
+        scoped.authorization_digest = fingerprint
+        return scoped
+
     def guard(self):
         if not self.policy: return
         if getattr(self.policy,"source_file",None):

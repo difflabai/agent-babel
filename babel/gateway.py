@@ -2,6 +2,7 @@
 from urllib.parse import urlsplit
 import threading
 import os
+import time
 from .auth import Policy, ScopedStore, public_origin
 from .oauth import rejection, LOG
 from .core import BridgeError, Store
@@ -45,6 +46,7 @@ class Gateway(BoundedServer):
         self.wake_config=wake_config or WakeConfig()
         self.transport=transport
         self.events = EventService(self.store, self.policy, wake_config or WakeConfig(), transport)
+        self.next_sweep = 0
         self.approvals = None
         super().__init__((host, port), GatewayHandler)
         self.port = self.server_address[1]
@@ -65,8 +67,12 @@ class Gateway(BoundedServer):
         # The existing server loop expires RAM payloads even with no tool traffic.
         if self.synthetic is not None:
             self.synthetic.expire()
-        if self.store.sessions:
-            try:self.store.sessions.cleanup()
+        # serve_forever calls this after *every* accept as well as on idle
+        # ticks. Never queue new connections behind a database writer.
+        now = time.monotonic()
+        if self.store.sessions and now >= self.next_sweep:
+            self.next_sweep = now + 0.5
+            try:self.store.try_session_cleanup()
             except BridgeError as exc:
                 if exc.status!=503:raise
 
@@ -180,11 +186,21 @@ class GatewayHandler(Handler):
             if "application/json" not in accept or "text/event-stream" not in accept:
                 raise BridgeError("MCP Accept must include application/json and text/event-stream", 406)
             request = self.read_json()
-            scoped = ScopedStore(self.server.store, role, self.request_policy.agents[role][1],self.request_policy)
+            scoped = ScopedStore.from_authenticated(self.server.store, role, self.request_policy)
             scoped.synthetic = self.server.synthetic
-            wake_config=self.server.wake_config
-            if getattr(wake_config,"source_file",None): wake_config=WakeConfig.load(wake_config.source_file)
-            events=EventService(self.server.store,self.request_policy,wake_config,self.server.transport)
+            # Inbox traffic cannot enqueue a wake. Avoid reconciling Grok and
+            # email subscriptions on every poll, claim and receipt. Staging
+            # and event operations still hot-reload the delivery policy.
+            params = request.get('params')
+            mailbox = (request.get('method') == 'tools/call' and isinstance(params, dict)
+                       and params.get('name') in ('list_contacts', 'receive_messages',
+                           'message_status', 'bridge_history', 'claim_message', 'acknowledge_message'))
+            events = None
+            if not mailbox:
+                wake_config = self.server.wake_config
+                if getattr(wake_config, 'source_file', None):
+                    wake_config = WakeConfig.load(wake_config.source_file)
+                events = EventService(self.server.store, self.request_policy, wake_config, self.server.transport)
             if modern:
                 status, result = mcp2.dispatch(scoped, role, request, events, self.headers)
                 self.respond(status, result)
