@@ -21,6 +21,7 @@ from babel.account_wake import (AuthRetry, Delivery, Mailbox, Quarantined, finge
                                 finish_rotation, locked, notice, read_json, write_json)
 from babel.core import BridgeError, identifier
 from babel.compact import encode, present
+from babel.tool_response import tool_hint
 from babel.lifecycle_dispatcher import Dispatcher
 from babel.native_lifecycle import event_key
 
@@ -173,7 +174,7 @@ class Bridge:
         ensure_enrollment(self.account_file)
         from babel.reporting import with_reporting_policy
         result = present(operation, arguments, lambda data: self._call(path, sid, operation, data))
-        return with_reporting_policy(path, result)
+        return with_reporting_policy(path, result, compact=arguments.get('compact',True))
 
     def _call(self, path, sid, operation, arguments):
         call=lambda **options:self.helper.call(path,operation,arguments,**options)
@@ -255,6 +256,10 @@ def main():
         elif args.action=='tool': result=bridge.tool(data['session_id'],data['operation'],data['arguments'])
         else: result=bridge.confirm(data['session_id'],data)
         print(encode(result))
-    except (BridgeError,Quarantined,OSError,ValueError,KeyError,RuntimeError):
+    except (BridgeError,Quarantined,OSError,ValueError,KeyError,RuntimeError) as error:
         # Provider payloads, private endpoint errors and credentials stay local.
+        hint=tool_hint(error) if args.action=='tool' else None
+        if hint:
+            print(encode({'error':hint}))
+            raise SystemExit(2) from None
         parser.exit(2,'Babel OpenCode integration unavailable; pending evidence retained.\n')

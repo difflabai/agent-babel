@@ -13,6 +13,7 @@ from account_session_helper import Helper, TOOLS, private, bind_reviewed
 from babel.account_bootstrap import context
 from babel.core import BridgeError
 from babel.compact import encode, present
+from babel.tool_response import tool_hint
 
 PEER = 'ntc@laptop'
 OPERATOR = 'root@159.195.17.119'
@@ -74,8 +75,9 @@ def main():
                                  lambda data: helper.call(path, args.tool, data))
         print(encode(result))
         return 0
-    except (BridgeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        print('Babel laptop connection failed: '+type(error).__name__+'. Private session files are retained.', file=__import__('sys').stderr)
+    except (BridgeError, OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError) as error:
+        hint = tool_hint(error) if args.action == 'tool' else None
+        print(hint or 'Babel laptop connection failed. Private session files are retained.', file=__import__('sys').stderr)
         return 1
 
 

@@ -26,6 +26,15 @@ function helper(action, data, directory) {
     child.on('close', code => {
       clearTimeout(timer);
       if (bytes > 65536) return reject(new Error('Babel output exceeds 64 KiB. Use compact:true or a smaller page.'));
+      // Only explicit, short tool diagnostics on stdout. Never echo stderr.
+      if (action === 'tool' && code === 2 && bytes < 256) {
+        try {
+          const detail = JSON.parse(output);
+          if (typeof detail?.error === 'string' && Object.keys(detail).length === 1) {
+            return reject(new Error(detail.error));
+          }
+        } catch { /* Unrecognized failure. */ }
+      }
       if (code !== 0) return reject(new Error('Babel helper unavailable; pending evidence retained.'));
       try { resolve(JSON.parse(output)); } catch { reject(new Error('Invalid Babel helper response.')); }
     });

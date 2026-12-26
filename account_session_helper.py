@@ -20,6 +20,7 @@ from urllib.error import HTTPError
 from babel.account_bootstrap import context, local_key, PEERS, NATIVE
 from babel.core import BridgeError
 from babel.compact import encode, present
+from babel.tool_response import decode, INVALID, ToolFailure, tool_hint
 
 BASE='https://babel.255bits.com/mcp/v1'
 TOOLS=frozenset(('list_contacts','stage_message','receive_messages','claim_message','acknowledge_message','message_status','bridge_history','stage_report','read_report'))
@@ -276,8 +277,9 @@ class Helper:
         except HTTPError as error:
             error.close()  # The exception owns the socket; callers need only its code.
             raise
-        if 'error' in payload or payload['result'].get('isError'):raise BridgeError('Authenticated Babel helper call failed')
-        return json.loads(payload['result']['content'][0]['text'])
+        except (ValueError,RecursionError):
+            raise ToolFailure(INVALID) from None
+        return decode(tool,args,payload)
 
     def verify(self,path,credential):
         import fcntl
@@ -353,12 +355,14 @@ def main():
             if not (path/'token').exists():raise SessionNotPrepared()
             result=present(a.tool,data,lambda args:helper.call(path,a.tool,args))
             from babel.reporting import with_reporting_policy
-            result=with_reporting_policy(path,result)
+            result=with_reporting_policy(path,result,compact=data.get('compact',True))
         print(encode(result))
     except SessionNotPrepared:
         p.exit(2,'Babel native session is not prepared; its trusted startup hook must prepare it. No session state was created.\n')
-    except (BridgeError,OSError,ValueError,KeyError):
+    except (BridgeError,OSError,ValueError,KeyError,RecursionError) as error:
         # Never dump exception URLs, tokens, config, headers or provider payloads.
+        hint=tool_hint(error) if a.action=='tool' else None
+        if hint:p.exit(2,hint+'\n')
         p.exit(2,'Babel account helper failed; preserve its existing instance and private enrollment request.\n')
 
 if __name__=='__main__':main()

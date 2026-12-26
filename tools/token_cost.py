@@ -14,6 +14,9 @@ import tempfile
 from unittest.mock import patch
 
 
+SHORT_TEXT = "Checked the worker on Python 3.10 and 3.13. All tests passed. Review the release before rollout. "
+
+
 def profile():
     coordinator = "example.dots.lead_20261001"
     worker = "example.codex.auto_37ca887649329b4319da57db945aa2fb"
@@ -38,7 +41,7 @@ def measure(source):
     from babel.core import Store
     from babel.mcp import INSTRUCTIONS, dispatch
     from babel.prompt_intake import REPORTING_HINT
-    from babel.reporting import report_tool
+    from babel.reporting import report_tool, with_reporting_policy
     updated = (source / "babel" / "compact.py").exists()
     if updated:
         from babel.compact import present, encode
@@ -70,8 +73,15 @@ def measure(source):
         results["discovery"] = [INSTRUCTIONS, json.dumps(tools["result"]["tools"], separators=(",", ":"))]
         results["first prompt hint"] = [REPORTING_HINT]
         results["contact"] = [call(sender, "list_contacts", {})]
+        with tempfile.TemporaryDirectory() as folder, patch("babel.reporting.local_store", return_value=Path(folder)):
+            row = json.loads(results["contact"][0])
+            options = {"compact": True} if updated else {}
+            first = with_reporting_policy(Path(folder), row, **options)
+            assert "local_reporting_policy" in first
+            assert with_reporting_policy(Path(folder), row, **options) == row
+            results["first native contact"] = [encode(first) if updated else json.dumps(first)]
         results["idle inbox"] = [call(target, "receive_messages", {})]
-        unit = "Checked the worker on Python 3.10 and 3.13. All tests passed. Review the release before rollout. "
+        unit = SHORT_TEXT
         for label, body in (("short", unit), ("4 KiB", (unit * 50)[:4096])):
             mid = "message-" + sha256(label.encode()).hexdigest()[:24]
             lease = {"message_id": mid, "claim_id": "wake_" + sha256(mid.encode()).hexdigest()}

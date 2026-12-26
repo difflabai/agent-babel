@@ -20,7 +20,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from .auth import TOKEN
 from .core import BridgeError, MAX_HOPS, identifier
 from .mcp import TOOLS, VERSIONS
-from .compact import PREFERENCE, encode
+from .compact import PREFERENCE, encode, present
+from .tool_response import decode, tool_hint
 from .channel_events import MAX_EVENTS, STREAM_HEADER, STREAM_VERSION, cursor
 from .events import EVENT_NAME
 
@@ -96,11 +97,23 @@ class BabelClient:
         self.cursor = None  # Process-local emission cursor, never a receipt.
 
     def rpc(self, method, params):
-        if method == "tools/call":
-            meta = params.get("_meta", {})
-            if not isinstance(meta, dict):
-                raise BridgeError("Invalid tool metadata")
-            params = {**params, "_meta": {**meta, PREFERENCE: True}}
+        if method != "tools/call":
+            raise BridgeError("Unsupported RPC")
+        name = params["name"]
+        meta = params.get("_meta", {})
+        if not isinstance(meta, dict):
+            raise BridgeError("Invalid tool metadata")
+
+        def fetch(args):
+            # Project here, exactly once, so options work on v1 gateways
+            # before and after their upgrade. Never resend a failed write.
+            request = {**params, "arguments": args, "_meta": {**meta, PREFERENCE: False}}
+            return decode(name, args, self._request(method, request))
+
+        view = present(name, params.get("arguments", {}), fetch, default=meta.get(PREFERENCE, True))
+        return {"content": [{"type": "text", "text": encode(view)}], "isError": False}
+
+    def _request(self, method, params):
         body = encode({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
         headers = {**self.mailbox.headers(), "Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream"}
@@ -108,10 +121,7 @@ class BabelClient:
             data = response.read(MAX_RESPONSE + 1)
         if len(data) > MAX_RESPONSE:
             raise BridgeError("Babel response exceeded its bound")
-        value = json.loads(data)
-        if not isinstance(value, dict) or "error" in value or not isinstance(value.get("result"), dict):
-            raise BridgeError("Babel RPC did not succeed")
-        return value["result"]
+        return json.loads(data)
 
     def events(self, stop):
         headers = {**self.mailbox.headers(), "Accept": "text/event-stream", STREAM_HEADER: STREAM_VERSION}
@@ -204,7 +214,7 @@ class Channel:
 
     def write(self, value):
         with self.output_lock:
-            self.output.write(json.dumps(value, ensure_ascii=False) + "\n")
+            self.output.write(encode(value) + "\n")
             self.output.flush()
 
     def pump(self):
@@ -300,9 +310,10 @@ class Channel:
                 return error(-32602, "Unsupported Babel tool or arguments")
             try:
                 result = self.client.rpc(method, params)
-            except (BridgeError, ValueError, OSError):
+            except (BridgeError, ValueError, OSError, RecursionError) as exc:
                 # Never include URL/header/exception text or retry a tool write.
-                result = {"content": [{"type": "text", "text": "Authenticated Babel call failed. Retry with the same IDs after checking connection."}], "isError": True}
+                hint = tool_hint(exc) or "Authenticated Babel call failed. Check connection and retry with the same IDs."
+                result = {"content": [{"type": "text", "text": hint}], "isError": True}
         else:
             return error(-32601, "Method not supported")
         return {"jsonrpc": "2.0", "id": rid, "result": result}

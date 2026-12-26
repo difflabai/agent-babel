@@ -188,6 +188,15 @@ test('UTF-8 split across stdout chunks stays exact and byte limits prevent overs
     process.stdin.on('end', () => {
       const {operation} = JSON.parse(data);
       if (!operation) return process.stdout.write('{}');
+      if (operation === 'acknowledge_message') {
+        process.stderr.write('secret operator error');
+        process.exitCode = 2;
+        return process.stdout.write(JSON.stringify({error:'Renew claim_message with the same IDs.'}));
+      }
+      if (operation === 'message_status') {
+        process.exitCode = 2;
+        return process.stdout.write('secret malformed response');
+      }
       const raw = Buffer.from(JSON.stringify({text:'🪶'.repeat(operation === 'bridge_history' ? 17000 : 1)}));
       const split = raw.indexOf(0xf0) + 2;
       process.stdout.write(raw.subarray(0, split));
@@ -203,6 +212,8 @@ test('UTF-8 split across stdout chunks stays exact and byte limits prevent overs
     const run = (operation, args={}) => hooks.tool.babel.execute({operation,arguments:args},
       {sessionID:sid, directory:root, ask:async()=>{}});
     assert.deepEqual(JSON.parse(await run('claim_message')), {text:'🪶'});
+    await assert.rejects(run('acknowledge_message'), {message:'Renew claim_message with the same IDs.'});
+    await assert.rejects(run('message_status'), {message:'Babel helper unavailable; pending evidence retained.'});
     await assert.rejects(run('bridge_history'), /smaller page/);
     await assert.rejects(run('stage_message',{text:'🪶'.repeat(16000)}), /Invalid Babel/);
   } finally {

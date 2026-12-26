@@ -244,14 +244,41 @@ class CompactTests(unittest.TestCase):
     def test_claude_client_preserves_metadata_and_never_retries(self):
         client = BabelClient(Mock(headers=lambda: {}))
         client.opener = Mock()
-        client.opener.open.return_value = io.BytesIO(b'{"result":{"content":[]}}')
+        receipt = {"message": {"id": MID, "text": "NO ECHO", "status": "queued"}, "duplicate": False}
+        client.opener.open.return_value = io.BytesIO(encode({"result": {
+            "content": [{"type": "text", "text": encode(receipt)}]}}).encode())
         params = rpc("stage_message", {"message_id": MID}, {"existing": "kept"})["params"]
         before = deepcopy(params)
-        client.rpc("tools/call", params)
+        result = client.rpc("tools/call", params)
+        self.assertNotIn("NO ECHO", encode(result))
+        self.assertEqual(json.loads(result["content"][0]["text"])["message"]["id"], MID)
         self.assertEqual(params, before)
         self.assertEqual(client.opener.open.call_count, 1)
         self.assertEqual(json.loads(client.opener.open.call_args.args[0].data)["params"]["_meta"],
-                         {PREFERENCE: True, "existing": "kept"})
+                         {PREFERENCE: False, "existing": "kept"})
+        client.opener.open.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            client.rpc("tools/call", params)
+        self.assertEqual(client.opener.open.call_count, 2)
+
+    def test_claude_query_and_full_override_work_on_legacy_gateway(self):
+        client = BabelClient(Mock(headers=lambda: {}))
+        client.opener = Mock()
+
+        def legacy(request, **options):
+            params = json.loads(request.data)["params"]
+            self.assertEqual(params["arguments"], {})
+            self.assertFalse(params["_meta"][PREFERENCE])
+            return io.BytesIO(encode(dispatch(self.scope(DOT), DOT, rpc("list_contacts"))).encode())
+
+        client.opener.open.side_effect = legacy
+        for compact in (True, False):
+            params = rpc("list_contacts", {"query": "guestalias", "compact": compact})["params"]
+            result = client.rpc("tools/call", params)
+            row, = json.loads(result["content"][0]["text"])["contacts"]
+            self.assertEqual(row["recipient"], GUEST)
+            self.assertEqual("aliases" in row, not compact)
+        self.assertEqual(client.opener.open.call_count, 2)
 
 
 class ReportViews(unittest.TestCase):
@@ -400,15 +427,16 @@ class PresenterTests(unittest.TestCase):
 
 class BudgetTests(unittest.TestCase):
     def test_synthetic_context_budgets_without_a_tokenizer_dependency(self):
-        from tools.token_cost import measure
+        from tools.token_cost import SHORT_TEXT, measure
         import sys
         with patch.object(sys, "path", sys.path.copy()), patch("time.time", return_value=1800000000.25):
             sample = measure(Path(__file__).resolve().parents[1])
         sizes = {key: sum(len(part.encode()) for part in parts) for key, parts in sample.items()}
         self.assertLess(sizes["discovery"], 4400)
+        self.assertLess(sizes["first native contact"], 600)
         self.assertLess(sizes["short handoff"], 1500)
         self.assertLess(sizes["history (8 rows)"], 4100)
         self.assertLess(sizes["local report receipt"], 380)
         # The growing body is present once, in the claim. A second echo in
         # a receipt or inbox would cost another ~4000 bytes here.
-        self.assertEqual(sizes["4 KiB handoff"] - sizes["short handoff"], 4096 - 97)
+        self.assertEqual(sizes["4 KiB handoff"] - sizes["short handoff"], 4096 - len(SHORT_TEXT.encode()))

@@ -76,7 +76,7 @@ def local_store(instance):
     return root
 
 
-def with_reporting_policy(instance, result):
+def with_reporting_policy(instance, result, *, compact=False):
     """Reach existing helper senders on their next successful tool response.
 
     This is advisory adoption guidance, not proof of model compliance. Never
@@ -101,6 +101,9 @@ def with_reporting_policy(instance, result):
     except (OSError, BridgeError, ValueError):
         # A read-only workspace must not break existing selected-message tools.
         return result
+    if compact:
+        from .prompt_intake import REPORTING_HINT
+        return {**result, "local_reporting_policy": REPORTING_HINT}
     return {**result, "local_reporting_policy": POLICY}
 
 

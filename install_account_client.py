@@ -14,7 +14,7 @@ SOURCE = Path(__file__).resolve().parent
 RECEIPT = '.account-client-install.json'
 # Libraries first, public entrypoint last. No server/auth/policy implementation.
 CLIENT_FILES = (
-    'babel/account_bootstrap.py', 'babel/compact.py', 'babel/reporting.py', 'babel/prompt_intake.py',
+    'babel/account_bootstrap.py', 'babel/tool_response.py', 'babel/compact.py', 'babel/reporting.py', 'babel/prompt_intake.py',
     'babel/native_lifecycle.py', 'babel/grok_lifecycle.py', 'account_session_helper.py',
     'babel/account_enrollment.py', 'account_enrollment.py', 'babel/account_introduction.py',
     'babel/native_receiver.py', 'babel/account_wake.py', 'account_wake.py',

@@ -6,7 +6,8 @@ projections for delivery fingerprints, credential verification or approval.
 """
 import json
 
-from .core import BridgeError, fields
+from .core import fields
+from .tool_response import ToolFailure
 
 # Old v1 servers ignore this preference. Never retry a write to negotiate it.
 PREFERENCE = "com.255bits.babel/compact"
@@ -100,14 +101,14 @@ def contacts(args, call, compact):
     fields(args, ("query", "offset", "limit"))
     offset = args.get("offset", 0)
     if type(offset) is not int or not 0 <= offset < 2**63:
-        raise BridgeError("Invalid contact offset")
+        raise ToolFailure("Invalid contact offset")
     query = args.get("query", "")
     if "query" in args and (not isinstance(query, str) or not 1 <= len(query) <= 128
                             or not query.strip() or not query.isprintable()):
-        raise BridgeError("Use 1–128 printable characters for the contact query")
+        raise ToolFailure("Use 1–128 printable characters for the contact query")
     limit = args.get("limit", PAGE_SIZE if compact else MAX_LIMIT["list_contacts"])
     if type(limit) is not int or not 1 <= limit <= MAX_LIMIT["list_contacts"]:
-        raise BridgeError("Contact limit must be an integer from 1 to 100")
+        raise ToolFailure("Contact limit must be an integer from 1 to 100")
     result = call({})
     if "contacts" not in result or not (compact or args):
         return result  # Includes OpenCode's verified:false enrollment result.
@@ -123,17 +124,17 @@ def report_page(args, call):
     fields(args, ("message_id", "section", "offset"), ("message_id",))
     section = args.get("section", "summary")
     if section not in ("summary", "details"):
-        raise BridgeError("Choose summary or details")
+        raise ToolFailure("Choose summary or details")
     offset = args.get("offset", 0)
     if type(offset) is not int or not 0 <= offset <= 65536:
-        raise BridgeError("Invalid report offset")
+        raise ToolFailure("Invalid report offset")
     result = call({"message_id": args["message_id"]})
     if len(args) == 1 and len(encode(result).encode()) <= PAGE_BYTES:
         return result
     record = result["local_report"]
     lengths = {key: len(record[key]) for key in ("summary", "details") if key in record}
     if section not in lengths or offset > lengths[section]:
-        raise BridgeError("Report section or offset unavailable")
+        raise ToolFailure("Report section or offset unavailable")
     # A JSON-escaped character costs at most six UTF-8 bytes. Never split
     # a codepoint or echo another section while the reader is paging.
     text = record[section][offset:offset + 1024]
@@ -148,11 +149,11 @@ def report_page(args, call):
 def present(tool, arguments, call, *, default=True):
     """Validate display options before calling the underlying operation once."""
     if not isinstance(arguments, dict):
-        raise BridgeError("Tool arguments must be an object")
+        raise ToolFailure("Tool arguments must be an object")
     args = dict(arguments)
     compact = args.pop("compact", default)
     if type(compact) is not bool:
-        raise BridgeError("compact must be a boolean")
+        raise ToolFailure("compact must be a boolean")
     if tool == "list_contacts":
         return contacts(args, call, compact)
     if not compact:
@@ -163,7 +164,7 @@ def present(tool, arguments, call, *, default=True):
         limit = args.get("limit", PAGE_SIZE)
         maximum = MAX_LIMIT[tool]
         if type(limit) is not int or not 1 <= limit <= maximum:
-            raise BridgeError(f"limit must be an integer from 1 to {maximum}")
+            raise ToolFailure(f"limit must be an integer from 1 to {maximum}")
         result = call({**args, "limit": min(limit + 1, maximum)})
         return page(tool, result["messages"], limit)
     result = call(args)
@@ -172,6 +173,12 @@ def present(tool, arguments, call, *, default=True):
             return {**result, "local_report": select(result["local_report"], "message_id")}
         # message.id is also the private read_report key.
         result = select(result, "duplicate", "message", "summary_truncated")
+    elif tool == "claim_message":
+        if result.get("claimed") is False:
+            return select(result, "claimed", "message_id", "reason")
+        result = select(result, "claimed", "claim_id", "lease_seconds", "expires", "message")
+    elif tool == "stage_message":
+        result = select(result, "duplicate", "message")
     if "message" in result:
         return {**result, "message": message(tool, result["message"])}
-    return result  # Busy/already received, or an explicitly selected local read.
+    return result

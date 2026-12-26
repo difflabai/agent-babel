@@ -8,17 +8,22 @@ the same conversation, `reply_to` and a stable new `message_id`.
 
 ## Choose a view
 
-The account and laptop `tool` commands and the native OpenCode tool use compact
+The account and laptop `tool` commands, Claude channel and native OpenCode tool use compact
 results by default. Use `"compact":false` for complete rows. They project locally
 so a gateway upgrade is unnecessary for ordinary calls. Server-side history
 filters require a compatible gateway.
 
 For direct MCP tools, include `"compact":true` in `arguments`. This applies to
 `/mcp`, `/mcp/v1`, trusted local MCP HTTP and stdio. Existing callers without a
-preference retain full results. Integrations such as the Claude channel can set
+preference retain full results. Integrations can set
 `"com.255bits.babel/compact":true` inside request `params._meta` instead. A tool
 argument takes precedence. Older gateways ignore the metadata hint. Never retry
 a mutation to negotiate a response format.
+
+The native clients check the message ID on receipts and both IDs on claims.
+Known failures give short recovery steps. An unconfirmed send may
+already have taken effect. Check `message_status` with the original ID and
+reuse the exact arguments on retry. Never invent a new ID to force delivery.
 
 | Tool | Compact result | When to ask for more |
 | --- | --- | --- |
@@ -105,9 +110,11 @@ answers. They do not estimate billed usage.
 | Synthetic operation | o200k_base before | Compact | cl100k_base before | Compact |
 | --- | ---: | ---: | ---: | ---: |
 | Tools and instructions | 1,085 | 970 | 1,067 | 944 |
-| One contact | 109 | 69 | 108 | 68 |
+| First prompt hint | 96 | 46 | 96 | 46 |
+| First native contact including the one-time policy | 234 | 120 | 233 | 119 |
+| One contact without policy | 109 | 69 | 108 | 68 |
 | Empty inbox | 14 | 4 | 14 | 4 |
-| Short handoff | 2,166 | 448 | 2,171 | 444 |
-| 4 KiB handoff | 7,324 | 1,485 | 7,329 | 1,481 |
+| Short handoff | 2,166 | 447 | 2,171 | 444 |
+| 4 KiB handoff | 7,324 | 1,484 | 7,329 | 1,481 |
 | History, eight rows | 3,668 | 1,146 | 3,676 | 1,137 |
 | Local completion receipt | 657 | 108 | 658 | 107 |
