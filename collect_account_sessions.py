@@ -13,12 +13,13 @@ import os
 from pathlib import Path
 from account_session_helper import private, replace
 from babel.core import BridgeError
-from babel.session_leases import PEERS, SessionLeases
+from babel.session_leases import SessionLeases
+from babel.account_peers import POP_PEERS
 from babel.account_bootstrap import local_key
 
 # The laptop submits its own native request through existing operator SSH.
 # The remote collector remains scoped to the two pinned Pop accounts.
-COLLECTOR_PEERS = PEERS - {'ntc@laptop'}
+COLLECTOR_PEERS = POP_PEERS
 
 SSH_OPTIONS=['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','PreferredAuthentications=publickey',
              '-o','PasswordAuthentication=no','-o','KbdInteractiveAuthentication=no','-o','ConnectTimeout=8']

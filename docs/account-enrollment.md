@@ -82,3 +82,37 @@ apply. Verify a genuinely new session's authenticated contact lookup, then a
 real coordinator reply that causes inference in that same idle session and is
 claimed and acknowledged by its worker. A local event, accepted enrollment,
 queued notification, or successful SSH command alone is not that proof.
+
+## Additional machines and current CLI sessions
+
+An operator can install a regular, root-owned `/etc/agent-babel-peers.json`
+containing up to 32 distinct exact UNIX user and host pairs, for example
+`["worker@node-2"]`. Do this on the relevant client and gateway before
+enabling the same pair and clients in the private trusted accounts policy.
+The file must be readable by the service, with no group or world write access.
+Restart the service to load changes. This does not extend the Pop collector,
+authorize a network caller, grant access to another account or enable a client.
+The standard CLI, Claude prompt intake and private operator use the same list.
+
+On machines without an operator login, choose `pinned-ssh-session` instead of
+`pinned-ssh-operator` in the private opt-in file. It uses only this account's
+private `enrollment-key` and authenticated `enrollment-host` beside the config,
+with no agent, global host keys or fallback login. On the operator side, bind
+each public key to a forced command for exactly one approved peer, disable
+forwarding and interactive access, validate the evidence and allow only the
+approved clients. Do not grant the login general operator access or accept a
+peer, legacy binding or administrative action from the request.
+
+A running Codex or Claude CLI can explicitly connect its own mailbox even if it
+started before hooks were installed. For example, in that Codex session run
+
+```sh
+python3 ~/.local/lib/agent-babel/account_session_helper.py connect --client codex \
+  --account-file ~/.config/255bits/agent-babel/trusted-account.json
+```
+
+Use `--client claude` in Claude. This reads only the selected CLI's exported
+session ID and requires an enabled transport on the owning host. It checks
+existing contacts first. Only a bootstrap digest may be submitted. Setup,
+tool reads and retries never count as work or resume an expired lease. Hooks
+and automatic wake still require their own native review.
