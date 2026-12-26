@@ -15,7 +15,7 @@ Prepared 2026-10-02. All tests use temporary bridge databases, ephemeral loopbac
 
 No live client round trip, production callback verification, remote TLS deployment, real Grok routine or Ada subscription is represented by these tests. An approved Auth0 tenant, provider/client settings and real native-client acceptance are operator setup prerequisites; see [OAuth setup](oauth.md).
 
-Pinned PyJWT 2.15.1 / cryptography 50.0.2 passed all ten OAuth/transport tests inside the network-disabled OAuth container. Caddy configuration validated successfully with networking disabled; no certificates or public services were created. GitHub Actions runs the full suite on Python 3.10 and 3.13 with pinned OAuth dependencies and verifies both images. Remote status is visible in the repository Actions page.
+Pinned PyJWT 2.15.1 / cryptography 50.0.2 passed all ten OAuth/transport tests inside the network-disabled OAuth container. Caddy configuration validated successfully with networking disabled; no certificates or public services were created. GitHub Actions runs the full suite on Python 3.10, 3.13 and 3.15 with pinned OAuth dependencies and verifies both images. Remote status is visible in the repository Actions page.
 
 ## Invited participant feature verification
 
