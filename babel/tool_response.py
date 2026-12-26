@@ -1,5 +1,6 @@
 """Validate native MCP replies and expose only fixed, actionable diagnostics."""
 import json
+import math
 from urllib.error import HTTPError
 
 from .core import BridgeError
@@ -63,7 +64,8 @@ def tool_hint(error):
 def decode(tool, args, payload):
     """Check receipt and claim bindings before a view drops any fields."""
     try:
-        if not isinstance(payload, dict) or "error" in payload or payload.get("id", 1) != 1:
+        if (not isinstance(payload, dict) or "error" in payload or payload.get("jsonrpc", "2.0") != "2.0"
+                or type(payload.get("id", 1)) is not int or payload.get("id", 1) != 1):
             raise ToolFailure(INVALID)
         result = payload["result"]
         part, = result["content"]
@@ -82,7 +84,8 @@ def decode(tool, args, payload):
                 raise ToolFailure(INVALID)
             return value
         if tool == "claim_message" and value.get("claimed") is False:
-            if value["message_id"] != args["message_id"] or "message" in value:
+            if (value["message_id"] != args["message_id"] or "message" in value
+                    or value["reason"] not in ("busy", "acknowledged")):
                 raise ToolFailure(INVALID)
             return value
         row = value["message"]
@@ -90,14 +93,17 @@ def decode(tool, args, payload):
             raise ToolFailure(INVALID)
         if tool == "claim_message":
             if (value["claimed"] is not True or value["claim_id"] != args["claim_id"]
+                    or type(value["lease_seconds"]) is not int or value["lease_seconds"] <= 0
+                    or type(value["expires"]) not in (int, float) or not math.isfinite(value["expires"])
                     or row["status"] != "queued" or not all(isinstance(row[k], str) and row[k].strip()
                         for k in ("source", "recipient", "provenance", "text"))):
                 raise ToolFailure(INVALID)
         if tool == "stage_message" and type(value["duplicate"]) is not bool:
             raise ToolFailure(INVALID)
         if tool == "acknowledge_message" and (row["status"] != "acknowledged"
-                or row["receipt"] != "mcp-recipient" or type(row["acknowledged"]) not in (int, float)):
+                or row["receipt"] != "mcp-recipient" or type(row["acknowledged"]) not in (int, float)
+                or not math.isfinite(row["acknowledged"])):
             raise ToolFailure(INVALID)
         return value
-    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         raise ToolFailure(INVALID) from None

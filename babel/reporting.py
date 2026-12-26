@@ -93,18 +93,24 @@ def with_reporting_policy(instance, result, *, compact=False):
                 # No report content belongs here. File presence is enough
                 # even if the advisory write was interrupted.
                 return result
+            hint = POLICY
+            if compact:
+                from .compact import encode, PAGE_BYTES
+                from .prompt_intake import REPORTING_HINT
+                hint = REPORTING_HINT
+                # Keep the first page within the same bound as every later
+                # page. Never shorten a claim or move a cursor for a hint.
+                if len(encode({**result, "local_reporting_policy": hint}).encode()) > PAGE_BYTES:
+                    return result  # Leave the marker unset for a smaller result.
             fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w") as stream:
                 stream.write('{"version":1}\n')
                 stream.flush()
                 os.fsync(stream.fileno())
-    except (OSError, BridgeError, ValueError):
+    except (OSError, BridgeError, ValueError, TypeError, RecursionError, ImportError):
         # A read-only workspace must not break existing selected-message tools.
         return result
-    if compact:
-        from .prompt_intake import REPORTING_HINT
-        return {**result, "local_reporting_policy": REPORTING_HINT}
-    return {**result, "local_reporting_policy": POLICY}
+    return {**result, "local_reporting_policy": hint}
 
 
 @contextmanager

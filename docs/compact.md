@@ -46,7 +46,9 @@ names across the **entire** permitted directory.
 These are tool arguments. Compact pages default to eight rows with an 8 KiB
 JSON budget for the list result, stopping between rows. Use returned cursors,
 even when fewer rows than requested fit. A final empty page is possible at
-the legacy maximum. Keep filters fixed. Omit the cursor to restart a scan
+the legacy maximum. The native reporting hint waits for a response with
+room. A selected claim always keeps its full text. Keep filters fixed.
+Omit the cursor to restart a scan
 after contact changes, late approvals or claim expiry.
 
 | Goal | Arguments | Continue |

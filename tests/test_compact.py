@@ -418,6 +418,18 @@ class ReportViews(unittest.TestCase):
                 marker.write_text(bad)
                 self.assertEqual(with_reporting_policy(self.root, result), result)
 
+    def test_policy_hint_waits_for_space_without_changing_a_page_or_claim(self):
+        with patch("babel.reporting.local_store", return_value=self.root):
+            page = {"messages": [{"seq": 2, "preview": "x" * (PAGE_BYTES - 180)}], "next_before": 2}
+            claim = {"claimed": True, "message": {"text": "🪶" * (MAX_TEXT_BYTES // 4)}}
+            for original in (page, claim):
+                before = deepcopy(original)
+                self.assertEqual(with_reporting_policy(self.root, original, compact=True), before)
+            self.assertLess(len(encode(page).encode()), PAGE_BYTES)
+            small = {"messages": []}
+            self.assertIn("local_reporting_policy", with_reporting_policy(self.root, small, compact=True))
+            self.assertEqual(with_reporting_policy(self.root, small, compact=True), small)
+
 
 class PresenterTests(unittest.TestCase):
     def test_controls_are_client_side_and_never_replay_a_write(self):

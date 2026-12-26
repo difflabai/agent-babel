@@ -129,10 +129,17 @@ class NativeResults(unittest.TestCase):
             self.assertIn(expected, self.tool("stage_message", {}, response=exc, error=True))
 
     def test_malformed_claims_and_receipts_never_imply_success(self):
-        valid = {"claimed": True, "claim_id": CLAIM["claim_id"], "message": {
+        valid = {"claimed": True, "claim_id": CLAIM["claim_id"], "lease_seconds": 120, "expires": 1800000120, "message": {
             "id": MID, "status": "queued", "text": BODY, "source": "ada", "recipient": "grokbot", "provenance": "mcp"}}
+        self.assertEqual(decode("claim_message", CLAIM, envelope(valid)), valid)
+        for reason in ("busy", "acknowledged"):
+            refusal = {"claimed": False, "message_id": MID, "reason": reason}
+            self.assertEqual(decode("claim_message", CLAIM, envelope(refusal)), refusal)
         for payload in ([], {"error": "SECRET"}, {"result": None}, {"result": {"content": []}},
                         dict(envelope(valid), id=2), envelope(dict(valid, claim_id="other-claim")),
+                        dict(envelope(valid), id=True), envelope(dict(valid, expires=float("nan"))),
+                        envelope(dict(valid, lease_seconds=False)),
+                        envelope({"claimed": False, "message_id": MID, "reason": "SECRET"}),
                         envelope(dict(valid, message=dict(valid["message"], text=None))),
                         envelope(dict(valid, message=dict(valid["message"], id="wrong-message"))),
                         envelope(dict(valid, claimed=False, message_id=MID))):
