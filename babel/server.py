@@ -43,6 +43,9 @@ class Server(BoundedServer):
     def __init__(self, port, store=None, container=False):
         super().__init__(("0.0.0.0" if container else "127.0.0.1", port), Handler)
         self.store = store if store is not None else Store()
+        if os.environ.get("BABEL_TRUSTED_ACCOUNTS_FILE"):
+            from .session_leases import SessionLeases, load_accounts
+            SessionLeases(self.store,load_accounts(os.environ["BABEL_TRUSTED_ACCOUNTS_FILE"]))
         self.policy_file=os.environ.get("BABEL_AUTH_FILE")
         self.store.policy_provider=self.current_policy if self.policy_file else None
         if self.policy_file: self.store.sync_policy(self.current_policy())
@@ -53,7 +56,7 @@ class Server(BoundedServer):
 
     def current_policy(self):
         from .auth import Policy
-        return Policy.load(self.policy_file) if self.policy_file else None
+        return self.store.authorized_policy(Policy.load(self.policy_file)) if self.policy_file else None
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "AgentBabel/0.4"
@@ -77,7 +80,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self, status, body=None, content_type="application/json", extra=None):
         payload = b"" if body is None else (
-            body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8"))
+            body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
@@ -151,7 +154,12 @@ class Handler(BaseHTTPRequestHandler):
                         except BridgeError: continue
                         participants.append(pid)
                     conversations=[cid for cid,c in policy.conversations.items() if c["state"]=="active"]
-                self.respond(200, {"csrf": self.server.csrf, "agents": participants, "conversations":conversations})
+                from .directory import operator_labels
+                # Retired identities can still appear in approval/history views.
+                known=policy.participants if policy and policy.multi_owner else participants
+                directory=operator_labels(policy,known)
+                self.respond(200, {"csrf": self.server.csrf, "agents": participants,
+                                   "conversations":conversations, "directory":directory})
             elif path == "/api/health":
                 self.respond(200, {"status": "ok", "network": "loopback-only", "live_adapters": False,
                                   "events": False, "mcp": "tools-only", "version": "0.4.0"})

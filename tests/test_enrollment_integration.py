@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from babel.account_wake import Receiver
+from babel.account_wake import AuthRetry
 from babel.claude_wake import Channel
 from babel.core import BridgeError
 from babel.opencode_bridge import Bridge
@@ -25,8 +26,9 @@ class EnrollmentRetryIntegrationTests(unittest.TestCase):
         channel.account_file = Path('/synthetic/account/trusted-account.json')
         channel.binding = lambda: '10000000-0000-4000-8000-000000000001'
         channel.root, channel.helper = channel.account_file.parent, Mock()
+        channel.retry = AuthRetry()
         with patch('babel.account_enrollment.ensure_enrollment', return_value=False) as schedule:
-            with patch('babel.claude_wake.Mailbox', side_effect=BridgeError('Enrollment pending')):
+            with patch('babel.claude_wake.finish_rotation'), patch('babel.claude_wake.Mailbox', side_effect=BridgeError('Enrollment pending')):
                 with self.assertRaises(BridgeError):
                     channel.tick()
         schedule.assert_called_once_with(channel.account_file)
@@ -36,7 +38,7 @@ class EnrollmentRetryIntegrationTests(unittest.TestCase):
         bridge.account_file = Path('/synthetic/account/trusted-account.json')
         bridge.root, bridge.helper = bridge.account_file.parent, Mock()
         with patch('babel.account_enrollment.ensure_enrollment', return_value=False) as schedule:
-            with patch('babel.opencode_bridge.Mailbox', side_effect=BridgeError('Enrollment pending')):
+            with patch('babel.opencode_bridge.finish_rotation'), patch('babel.opencode_bridge.Mailbox', side_effect=BridgeError('Enrollment pending')):
                 with self.assertRaises(BridgeError):
                     bridge.poll('ses_synthetic12345678')
         schedule.assert_called_once_with(bridge.account_file)

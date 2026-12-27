@@ -71,11 +71,29 @@ class SessionReplyTests(unittest.TestCase):
     def contacts(self, role=EMBER):
         return self.scope(role).contacts(role)
 
+    def test_single_route_checks_do_not_traverse_unrelated_leases(self):
+        self.incoming()
+        self.policy.session_dynamic_roles.add(OTHER)
+        with patch.object(self.leases, 'row', wraps=self.leases.row) as lookup:
+            self.policy.assert_route(CID, EMBER, WORKER)
+            self.assertIn((CID, EMBER, WORKER), self.policy.visible_pairs(WORKER))
+            self.assertGreater(lookup.call_count, 0)
+            self.assertTrue(all(args == (WORKER,) for args, _ in lookup.call_args_list))
+
+    def test_canonical_reply_does_not_walk_unrelated_mailboxes(self):
+        self.incoming()
+        self.assertTrue(self.contacts()[0]["reply_only"])
+        self.policy.session_dynamic_roles.add(OTHER)
+        with patch.object(self.leases, 'row', wraps=self.leases.row) as lookup:
+            self.assertEqual(self.reply()['message']['recipient'], WORKER)
+            self.assertGreater(lookup.call_count, 0)
+            self.assertTrue(all(args == (WORKER,) for args, _ in lookup.call_args_list))
+
     def test_approved_acknowledged_parent_discovery_reply_and_dedup(self):
         ember = self.scope()
         self.assertFalse(self.contacts())
         parent = self.incoming()
-        self.assertEqual(self.contacts(), [dict(recipient=WORKER, conversation_id=CID)])
+        self.assertEqual([(c["recipient"],c["conversation_id"]) for c in self.contacts()], [(WORKER,CID)])
         ember.claim_message(parent['id'], EMBER, 'reply-claim-0001')
         ember.acknowledge(parent['id'], EMBER, 'reply-claim-0001')
         row = self.reply(scope=ember)['message']
@@ -104,7 +122,7 @@ class SessionReplyTests(unittest.TestCase):
         self.policy.session_generations[GUEST] = 1
         self.leases.row = lambda pid: (dict(self.row) if pid == WORKER else
             dict(self.row, participant=GUEST, conversation='guest_incoming_01') if pid == GUEST else None)
-        self.assertEqual(self.contacts(), [dict(recipient=WORKER, conversation_id=CID)])
+        self.assertEqual([(c["recipient"],c["conversation_id"]) for c in self.contacts()], [(WORKER,CID)])
         for role in (OTHER, GUEST):
             self.assertNotIn(dict(recipient=WORKER, conversation_id=CID), self.contacts(role))
             with self.assertRaises(BridgeError):
@@ -241,7 +259,7 @@ class SessionReplyTests(unittest.TestCase):
                 message_id='http-question-0001', text='Question?')['message']
             call(EMBER, 'claim_message', message_id=parent['id'], claim_id='http-claim-0001')
             call(EMBER, 'acknowledge_message', message_id=parent['id'], claim_id='http-claim-0001')
-            self.assertEqual(call(EMBER, 'list_contacts')['contacts'], [dict(recipient=WORKER, conversation_id=CID)])
+            self.assertEqual([(c["recipient"],c["conversation_id"]) for c in call(EMBER, 'list_contacts')['contacts']], [(WORKER,CID)])
             reply = call(EMBER, 'stage_message', recipient=WORKER, conversation_id=CID, reply_to=parent['id'],
                 message_id='http-reply-000001', text='Approved answer.')['message']
             self.assertEqual([m['id'] for m in call(WORKER, 'receive_messages')['messages']], [reply['id']])

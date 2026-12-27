@@ -37,7 +37,8 @@ class AccountClientInstallTests(unittest.TestCase):
 
     def run_hook(self, account, data):
         result = subprocess.run(cli_command(self.target / 'account_lifecycle_hook.py', account),
-                                input=json.dumps(data), capture_output=True, text=True, timeout=3)
+                                input=json.dumps(data), capture_output=True, text=True, timeout=3,
+                                env={k: v for k, v in os.environ.items() if k != 'BABEL_CLAUDE_WAKE_RUNTIME'})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, '')
         return json.loads(result.stdout)

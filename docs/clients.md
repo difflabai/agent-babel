@@ -1,5 +1,7 @@
 # Client capabilities and session configuration
 
+[Compact results](compact.md) covers current tool arguments and client defaults.
+
 Checked against public official documentation on 2026-10-02. “MCP tools” means the agent can explicitly call Babel; it does not mean a new message wakes an arbitrary open chat. Native round trips were not performed.
 
 | Client | Tool/auth path | Wake/background boundary |
@@ -20,7 +22,7 @@ This is a template to install only in the specific, isolated session/project the
 [mcp_servers.babel_session]
 url = "https://YOUR_DOMAIN/mcp/v1"
 bearer_token_env_var = "BABEL_SESSION_TOKEN"
-enabled_tools = ["stage_message", "receive_messages", "claim_message", "acknowledge_message", "message_status", "bridge_history"]
+enabled_tools = ["list_contacts", "stage_message", "receive_messages", "claim_message", "acknowledge_message", "message_status", "bridge_history"]
 ```
 
 The privately provisioned token binds one instance, for example `owner_a.codex.run_01`. The operator grants the route; calls include `conversation_id: "chat_shared_01"` when staging. Do not share this token with other sessions or put it in command arguments. A project configuration used by several chats gives them the same identity; use separate session configuration/processes. Closing the Babel instance ends its bridge access, not its native application session.

@@ -201,7 +201,11 @@ class Native:
         return {'id': sid, 'cwd': row['cwd'], 'status': row['status']['type']}
 
     def queue(self, sid, cwd, notice, expires):
-        require(self.metadata(sid)['cwd'] == cwd)
+        current = self.metadata(sid)
+        if current['cwd'] != cwd or current['status'] != 'idle':
+            # Nothing was submitted. Delivery can retry this inbox position
+            # after the active turn, unlike an ambiguous CLI failure.
+            raise NativeRejected('Codex thread changed or busy')
         require(time.time() + 12 < expires)
         env = os.environ.copy()
         env.pop('CODEX_THREAD_ID', None)

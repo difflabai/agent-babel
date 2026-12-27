@@ -7,20 +7,17 @@ never reaches disk. No processes, network calls or background services are used.
 import hashlib
 import json
 import os
-import pwd
 import re
 import stat
 import time
+from .account_peers import approved_owner
 
 UUID = re.compile(r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\Z')
 MAX_PENDING = 128
 REPORTING_HINT = (
-    'Babel compact reporting policy: use the local helper tool stage_report for worker notifications, '
-    'not the remote MCP tool. Notify substantive completion, failures, actionable blockers, '
-    'approval requests, questions and experiment transitions; routine progress/tool/subagent/status '
-    'reports stay local. Use stable task_ref/event_ref; questions use pending/resolved plus revision. '
-    'Approvals still require actual owner approval and never expand grants. Read the installed '
-    'WORKER-INSTRUCTIONS.md for the exact local helper contract and private detail reads.'
+    'Local stage_report only for completion, failure, blockers, approvals, questions and experiment '
+    'transitions. Keep routine activity local. Stable task_ref/event_ref, question state/revision. '
+    'Owner consent stays required. See WORKER-INSTRUCTIONS.md.'
 )
 
 
@@ -91,7 +88,7 @@ def observation(clock=time.time):
 
 
 def location(root, peer, sid, create=False):
-    if peer not in ('mikkel@pop-os', 'work@pop-os') or pwd.getpwuid(os.getuid()).pw_name != peer.split('@')[0]:
+    if not approved_owner(peer):
         raise ValueError('Prompt account is not approved')
     root = no_symlinks(root)
     if create:

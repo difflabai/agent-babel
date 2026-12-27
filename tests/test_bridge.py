@@ -113,6 +113,23 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(BridgeError): self.store.approve(row["id"])
         with self.assertRaises(BridgeError): self.store.acknowledge(row["id"], "grokbot")
 
+    def test_large_visibility_keeps_exact_route_triples_and_legacy_nulls(self):
+        legacy, named, hidden = (self.stage() for _ in range(3))
+        for row in (legacy, named, hidden):
+            self.store.approve(row['id'])
+        with self.store.transaction():
+            self.store.db.executemany('UPDATE messages SET conversation_id=? WHERE id=?',
+                                      [('named-route', named['id']), ('other-route', hidden['id'])])
+        routes = [('route-%04d' % i, 'ada', 'grokbot') for i in range(2048)]
+        routes.extend([('named-route', 'ada', 'grokbot'), ('other-route', 'grokbot', 'ada')])
+        for read in (self.store.inbox, self.store.history):
+            with self.subTest(reader=read.__name__):
+                self.assertEqual([r['id'] for r in read('grokbot', visibility=routes)], [named['id']])
+                with_legacy = routes + [(None, 'ada', 'grokbot')]
+                self.assertEqual({r['id'] for r in read('grokbot', visibility=with_legacy)},
+                                 {named['id'], legacy['id']})
+                self.assertEqual(read('grokbot', visibility=[]), [])
+
     def test_history_is_scoped_and_paginated(self):
         outgoing = self.stage()
         self.stage(source="grokbot", recipient="muse")
@@ -213,6 +230,25 @@ class MCPTests(unittest.TestCase):
         self.assertTrue(self.call("acknowledge_message", {"message_id": row["id"]})["isError"])
         self.assertFalse(self.call("acknowledge_message", {"message_id": row["id"]}, "grokbot")["isError"])
 
+    def test_receive_messages_advertises_and_honors_native_inbox_cursors(self):
+        tools = self.rpc('tools/list')['result']['tools']
+        receive = next(tool for tool in tools if tool['name'] == 'receive_messages')
+        self.assertTrue({'after', 'after_created'} <= receive['inputSchema']['properties'].keys())
+        first, second = [self.store.stage('ada', 'grokbot', text)['message'] for text in ('first', 'second')]
+        for row in (first, second):
+            self.store.approve(row['id'])
+        # Use distinct, deterministic timestamps even on coarse system clocks.
+        with self.store.transaction():
+            self.store.db.executemany('UPDATE messages SET created=? WHERE id=?',
+                                      [(10, first['id']), (20, second['id'])])
+        for args in ({'limit': 50, 'after': first['seq']}, {'after_created': 10}):
+            result = self.call('receive_messages', args, role='grokbot')
+            self.assertFalse(result['isError'])
+            rows = json.loads(result['content'][0]['text'])['messages']
+            self.assertEqual([row['id'] for row in rows], [second['id']])
+        for args in ({'after': True}, {'after': -1}, {'after': 2**63}, {'after_created': 10**400}):
+            self.assertTrue(self.call('receive_messages', args, role='grokbot')['isError'])
+
     def test_invalid_jsonrpc_and_arguments(self):
         for request in ([], None, {"method": "ping"}, {"jsonrpc": "2.0", "method": 1},
                         {"jsonrpc": "2.0", "id": [], "method": "ping"}):
@@ -237,6 +273,25 @@ class MCPTests(unittest.TestCase):
         responses = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3])
         self.assertEqual(len(responses[1]["result"]["tools"]), 7)
+        self.assertEqual(result.stderr, "")
+
+    def test_stdio_compact_draft_keeps_exact_full_read_in_one_frame(self):
+        mid = "stdio-compact-123"
+        text = "🪶\nSelected Unicode 単語" * 40
+        def frame(i, tool, **args):
+            return {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                    "params": {"name": tool, "arguments": {"message_id": mid, **args}}}
+        frames = [frame(1, "stage_message", recipient="grokbot", text=text, compact=True),
+                  frame(2, "message_status", compact=True), frame(3, "message_status")]
+        with tempfile.TemporaryDirectory(dir=ROOT, prefix=".test-stdio-") as folder:
+            result = subprocess.run([sys.executable, str(ROOT / "mcp_server.py"), "mcp", "--agent", "ada"],
+                cwd=ROOT, input="".join(json.dumps(f, ensure_ascii=False) + "\n" for f in frames),
+                text=True, capture_output=True, timeout=8, check=True, env={**os.environ, "BABEL_DATA_DIR": folder})
+        sent, status, full = [json.loads(json.loads(line)["result"]["content"][0]["text"])["message"]
+                              for line in result.stdout.splitlines()]
+        self.assertNotIn("text", sent)
+        self.assertEqual(status, {"id": mid, "status": "draft"})
+        self.assertEqual(full["text"], text)
         self.assertEqual(result.stderr, "")
 
 class HTTPTests(unittest.TestCase):
@@ -298,6 +353,19 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(status, 202); self.assertEqual(body, b"")
         self.assertEqual(self.request("/mcp/ada")[0], 405)
         self.assertEqual(self.request("/mcp/ada", method="DELETE")[0], 405)
+
+    def test_trusted_compact_view_does_not_trim_operator_history(self):
+        mid = "http-compact-operator"
+        body = "selected text 📚" * 100
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "stage_message",
+               "arguments": {"recipient": "grokbot", "message_id": mid, "text": body, "compact": True}}}
+        code, data, _ = self.request("/mcp/ada", rpc, {"Accept": "application/json, text/event-stream"})
+        self.assertEqual(code, 200)
+        staged = json.loads(json.loads(data)["result"]["content"][0]["text"])["message"]
+        self.assertEqual(staged["id"], mid)
+        self.assertNotIn("text", staged)
+        history = json.loads(self.request("/api/history")[1])["messages"]
+        self.assertEqual(next(row["text"] for row in history if row["id"] == mid), body)
 
     def test_manual_ui_flow_round_trip_both_directions(self):
         csrf = json.loads(self.request("/api/session")[1])["csrf"]

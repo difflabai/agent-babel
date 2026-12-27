@@ -40,18 +40,21 @@ BATCH = 4
 MAX_RECORDS = 32768
 IDLE = 86400
 SCAN_DELAY = 20
+RESCAN = 'rescan.pending'
 PASS_SECONDS = 45
 SSH_SECONDS = 10
-SSH = ('/usr/bin/ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+SSH_FLAGS = ('/usr/bin/ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
        '-o', 'PreferredAuthentications=publickey', '-o', 'PasswordAuthentication=no',
        '-o', 'KbdInteractiveAuthentication=no', '-o', 'NumberOfPasswordPrompts=0',
        '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=1',
        '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
        '-o', 'PermitLocalCommand=no', '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none',
-       '-o', 'HostName=159.195.17.119', '-o', 'User=root', '-o', 'Port=22',
+       '-o', 'HostName=159.195.17.119', '-o', 'Port=22',
        '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'RemoteCommand=none',
-       '-o', 'SendEnv=-*', '-o', 'LogLevel=ERROR',
-       'root@159.195.17.119', '/usr/local/sbin/agent-babel-trusted-session')
+       '-o', 'SendEnv=-*', '-o', 'LogLevel=ERROR')
+OPERATOR_COMMAND = '/usr/local/sbin/agent-babel-trusted-session'
+SSH = (*SSH_FLAGS, '-o', 'User=root', 'root@159.195.17.119', OPERATOR_COMMAND)
+SCOPED = 'pinned-ssh-session'
 
 
 class TransportUnavailable(RuntimeError):
@@ -131,6 +134,7 @@ class Configuration:
             raise BridgeError('Canonical owning account required')
         self.root = expected.parent
         self.enabled = False
+        self.scoped = False
         transport = self.root / TRANSPORT_FILE
         # Default disabled, including accounts with no integration installed.
         if not transport.exists() and not transport.is_symlink():
@@ -146,8 +150,9 @@ class Configuration:
         data = read_json(transport)
         if (not isinstance(data, dict) or set(data) != {'schema_version', 'enabled', 'transport'}
                 or type(data['schema_version']) is not int or data['schema_version'] != 1
-                or type(data['enabled']) is not bool or data['transport'] != 'pinned-ssh-operator'):
+                or type(data['enabled']) is not bool or data['transport'] not in ('pinned-ssh-operator', SCOPED)):
             raise BridgeError('Explicit private operator transport required')
+        self.scoped = data['transport'] == SCOPED
         self.enabled = data['enabled']
         self.instances = self.root / 'automatic-instances'
         self.state = self.root / STATE_DIRECTORY
@@ -212,21 +217,40 @@ def bounded_process(argv, data, *, env, timeout):
 
 
 class SSHTransport:
-    def __init__(self, home):
+    def __init__(self, home, *, scoped=False):
         self.home = home
+        self.scoped = scoped
 
-    def submit(self, peer, request, timeout=SSH_SECONDS):
+    def command(self, peer):
         if peer not in PEERS:
             raise BridgeError('Unapproved private account')
-        raw = bounded_process([*SSH, peer], (canonical(request) + '\n').encode(),
-                              env=ssh_environment(self.home), timeout=timeout)
+        if not self.scoped:
+            return [*SSH, peer]
+        root = self.home / '.config/255bits/agent-babel'
+        key, hosts = root / 'enrollment-key', root / 'enrollment-host'
+        for path in (key, hosts):
+            private(path)
+            if path.stat().st_nlink != 1:
+                raise BridgeError('Account-local enrollment files required')
+        return [*SSH_FLAGS, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+                '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'UpdateHostKeys=no',
+                '-o', 'UserKnownHostsFile=' + str(hosts), '-i', str(key),
+                'babel-enroll@159.195.17.119', OPERATOR_COMMAND, peer]
+
+    def submit(self, peer, request, timeout=SSH_SECONDS):
+        env = ssh_environment(self.home)
+        if self.scoped:
+            env.pop('SSH_AUTH_SOCK', None)
+        raw = bounded_process(self.command(peer), (canonical(request) + '\n').encode(),
+                              env=env, timeout=timeout)
         try:
             return json.loads(raw)
         except (ValueError, UnicodeError):
             raise OperatorRejected('Unverified operator reply') from None
 
 
-def validate_request(peer, folder, path, request, now):
+def validate_evidence(request, now):
+    """Schema shared by the local spool and restricted private operator."""
     required = {'schema_version', 'client', 'native_id', 'sha256', 'event_id', 'kind', 'observed_at'}
     if (not isinstance(request, dict) or set(request) - {'existing_participant'} != required
             or type(request['schema_version']) is not int or request['schema_version'] != 2):
@@ -243,12 +267,18 @@ def validate_request(peer, folder, path, request, now):
     observed = request['observed_at']
     if type(observed) not in (int, float) or not math.isfinite(observed) or not 0 < observed <= now:
         raise BridgeError('Invalid native observation time')
-    if folder != client + '-auto_' + local_key(peer, request) or path.name != event_key(event)[7:] + '.json':
-        raise BridgeError('Native metadata path mismatch')
     # Adopted mappings retain their separate reviewed manual operator path.
     # Their exact granted conversation is not present in native event metadata.
     if 'existing_participant' in request:
         raise BridgeError('Reviewed legacy operator mapping required')
+    return request
+
+
+def validate_request(peer, folder, path, request, now):
+    validate_evidence(request, now)
+    if (folder != request['client'] + '-auto_' + local_key(peer, request)
+            or path.name != event_key(request['event_id'])[7:] + '.json'):
+        raise BridgeError('Native metadata path mismatch')
     return request
 
 
@@ -289,7 +319,7 @@ def receipt(path, request):
 class Drainer:
     def __init__(self, config, *, transport=None, clock=time.time, monotonic=time.monotonic):
         self.config, self.clock, self.monotonic = config, clock, monotonic
-        self.transport = transport or SSHTransport(config.home)
+        self.transport = transport or SSHTransport(config.home, scoped=config.scoped)
         self.counts = {'accepted': 0, 'receipts': 0, 'rejected': 0, 'invalid': 0, 'stale': 0}
 
     def state(self):
@@ -362,6 +392,10 @@ class Drainer:
                 self.counts['invalid'] += 1
                 continue
             candidates, bootstrap_pending, bootstrap_accepted, complete, count = [], None, False, True, 0
+            newest_resume = None
+            def order(item):
+                request = item['request']
+                return (request['observed_at'], {'bootstrap': 0, 'resume': 1, 'turn': 2}[request['kind']], request['event_id'])
             for entry in os.scandir(spool):
                 if not entry.name.endswith('.json'):
                     continue
@@ -395,9 +429,9 @@ class Drainer:
                     item = {'folder': name, 'path': path, 'request': request, 'fingerprint': fp,
                             'retry_at': row[3] if row else 0, 'attempts': row[2] if row else 0}
                     candidates.append(item)
-                    candidates.sort(key=lambda x: (x['request']['observed_at'],
-                                                   {'bootstrap': 0, 'resume': 1, 'turn': 2}[x['request']['kind']],
-                                                   x['request']['event_id']))
+                    if request['kind'] == 'resume' and (newest_resume is None or order(item) > order(newest_resume)):
+                        newest_resume = item
+                    candidates.sort(key=order)
                     del candidates[BATCH:]
                     if request['kind'] == 'bootstrap':
                         bootstrap_pending = item
@@ -407,6 +441,14 @@ class Drainer:
             if not complete:
                 self.counts['invalid'] += 1
                 continue
+            if newest_resume is not None:
+                # Events go out in order, but a resume replaces the credential
+                # and activity of everything before it. An older event already
+                # tried without success may name a credential the server never
+                # saw; it must not hold the resume back until it ages out.
+                candidates = [item for item in candidates if not item['attempts'] or order(item) >= order(newest_resume)]
+                if newest_resume not in candidates and len(candidates) < BATCH:
+                    candidates.append(newest_resume)
             if bootstrap_pending is not None:
                 candidates = [bootstrap_pending] + [item for item in candidates if item is not bootstrap_pending]
             elif not bootstrap_accepted:
@@ -421,7 +463,7 @@ class Drainer:
         db.commit()
         return groups
 
-    def run(self):
+    def run(self, *, deadline=None, budget=BATCH):
         if not self.config.enabled:
             return {'state': 'disabled'}
         self.config.prepare_state()
@@ -433,7 +475,7 @@ class Drainer:
             self.update(db, 'high_water', now)
             if now < float(self.setting(db, 'transport_retry_at')):
                 return {'state': 'backoff', **self.counts}
-            end = self.monotonic() + PASS_SECONDS
+            end = self.monotonic() + PASS_SECONDS if deadline is None else deadline
             groups = self.scan(db, end - SSH_SECONDS)
             groups.sort(key=lambda g: g[0]['folder'])
             submit_cursor = self.setting(db, 'submit_cursor', '')
@@ -446,10 +488,10 @@ class Drainer:
             attempted, transport_retry, considered = 0, 0, set()
             # One event per session per round; a denied/old session cannot own
             # the batch. Its following events wait behind that exact head.
-            while groups and attempted < BATCH and self.monotonic() < end:
+            while groups and attempted < budget and self.monotonic() < end:
                 next_round = []
                 for group in groups:
-                    if attempted >= BATCH or self.monotonic() >= end:
+                    if attempted >= budget or self.monotonic() >= end:
                         break
                     item, rest = group[0], group[1:]
                     request, folder = item['request'], item['folder']
@@ -462,7 +504,8 @@ class Drainer:
                     except (BridgeError, OSError, ValueError, TypeError):
                         self.counts['invalid'] += 1
                         continue
-                    if not current.enabled or current.peer != self.config.peer:
+                    if (not current.enabled or current.peer != self.config.peer
+                            or current.scoped != self.config.scoped):
                         groups = []
                         break  # Owner opt-out stops later submissions in this pass.
                     if not unchanged:
@@ -520,12 +563,41 @@ class Drainer:
                     break
                 self.update(db, 'cursor', folder)
             db.commit()
-            result = {'schema_version': 1, 'state': 'drained', 'next_scan_at': self.clock() + SCAN_DELAY,
+            # A full batch can leave eligible work behind. Let the next
+            # ordinary receiver poll pick it up without the empty-scan delay.
+            delay = 0 if attempted == budget else SCAN_DELAY
+            result = {'schema_version': 1, 'state': 'drained', 'next_scan_at': self.clock() + delay,
                       'transport_retry_at': transport_retry, **self.counts}
             atomic(self.config.state / 'status.json', canonical(result) + '\n')
             return result
         finally:
             db.close()
+
+    def run_scheduled(self, fd):
+        """Coalesce overlapping hooks into one extra scan within the original limits."""
+        pending = self.config.state / RESCAN
+        deadline = self.monotonic() + PASS_SECONDS
+        budget = BATCH
+        for scan in range(2):
+            # The event itself was durably published before the scheduling hint.
+            # Only the singleton consumes hints, immediately before scanning.
+            pending.unlink(missing_ok=True)
+            try:
+                result = self.run(deadline=deadline, budget=budget)
+            finally:
+                # Release before checking the marker. A hook arriving after
+                # this point can start a successor even if we see no marker.
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            if (scan or result['state'] != 'drained' or result['transport_retry_at']
+                    or not pending.exists() or self.monotonic() + SSH_SECONDS >= deadline):
+                return
+            budget -= result['accepted'] + result['rejected']
+            if budget <= 0:
+                return
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return  # Another scheduler already owns the next pass.
 
 
 def ensure_enrollment(account_file, *, fresh=False):
@@ -537,12 +609,22 @@ def ensure_enrollment(account_file, *, fresh=False):
             return False
         config.prepare_state()
         status = config.state / 'status.json'
+        pending = config.state / RESCAN
         if status.exists() or status.is_symlink():
             data = read_json(status)
             now = time.time()
             # New real work may bypass empty-scan delay, never SSH failure backoff.
-            if data.get('transport_retry_at', 0) > now or (not fresh and data.get('next_scan_at', 0) > now):
+            if data.get('transport_retry_at', 0) > now or (
+                    not fresh and data.get('next_scan_at', 0) > now and not pending.exists()):
                 return False
+        if fresh:
+            # Publish before trying the nonblocking lock. A running worker
+            # may already have scanned this event's folder. No hook waits for
+            # it, and a burst of hooks needs only one empty, private marker.
+            try:
+                os.close(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+            except FileExistsError:
+                pass
         lock = config.state / 'run.lock'
         if lock.exists() or lock.is_symlink():
             private(lock)
@@ -582,7 +664,7 @@ def main():
         # A caller cannot name another process's lock descriptor. The inherited
         # descriptor keeps the singleton held after the native scheduler exits.
         fcntl.flock(args.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        Drainer(config).run()
+        Drainer(config).run_scheduled(args.lock_fd)
     except (BridgeError, OSError, ValueError, TypeError, sqlite3.Error, BlockingIOError):
         return  # No remote/private errors or evidence content enters model context.
 

@@ -14,7 +14,7 @@ import sqlite3
 import sys
 import time
 from account_session_helper import Helper, private, save, bind_reviewed
-from babel.account_bootstrap import local_key
+from babel.account_bootstrap import cli_context, local_key
 from babel.native_lifecycle import parse, event_key
 from babel.core import BridgeError
 from babel import prompt_intake
@@ -48,7 +48,7 @@ class Dispatcher:
 
     def flush(self, db, path, ctx):
         spool=self.helper.root/(ctx['client']+'-auto_'+local_key(self.helper.peer,ctx))
-        if not spool.exists():spool.mkdir(mode=0o700)
+        if not spool.exists():spool.mkdir(mode=0o700,parents=True)
         private(spool,True)
         folder = spool/'lifecycle-events'
         if not folder.exists(): folder.mkdir(mode=0o700)
@@ -119,6 +119,19 @@ class Dispatcher:
     def dispatch(self, client, data, *, env=None):
         item = parse(client, data, env=env)
         if item is None: return {'status':'ignored'}
+        if (client == 'codex' and item['phase'] == 'prompt' and isinstance(data.get('prompt'), str)
+                and data['prompt'].startswith('Babel mailbox notification for ')):
+            from babel.account_wake import acknowledged_notice
+            if acknowledged_notice(self.helper, item['native_id'], data['prompt']):
+                return {'status': 'already_acknowledged'}
+        return self._record(client, item)
+
+    def prepare_cli(self, client):
+        """Explicitly connect a running CLI. No synthetic hook, turn or resume."""
+        ctx = cli_context(client)
+        return self._record(client, {'phase': 'start', 'native_id': ctx['native_id'], 'source': 'cli'})
+
+    def _record(self, client, item):
         observed_order = prompt_intake.observation(self.clock) if client == 'claude' else None
         if client == 'claude' and item['phase'] == 'prompt':
             return prompt_intake.record(self.helper.root, self.helper.peer, item, observed_order)
@@ -127,7 +140,9 @@ class Dispatcher:
         # Optional reviewed mapping is shared with helper tool calls. No mapping
         # means a distinct new context; no other account/instance is auto-adopted.
         bind_reviewed(self.helper,self.helper.root.parent,ctx)
-        path = self.helper.path(ctx)
+        if item.get('source') == 'cli' and self.helper.legacy:
+            raise BridgeError('Reviewed legacy operator mapping required')
+        path = self.helper.path(ctx, create=True)
         fd = os.open(path/'lifecycle.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
         try:
             fcntl.flock(fd,fcntl.LOCK_EX)
@@ -207,6 +222,16 @@ class Dispatcher:
                     token = path/'token'
                     if not token.exists():
                         if kind != 'bootstrap': raise BridgeError('Native session needs bootstrap first')
+                        if item['source'] == 'cli':
+                            # A prompt can precede installation or startup. Only
+                            # initialize a pristine journal, never repair a lost
+                            # credential or discard evidence of earlier admission.
+                            allowed = {'lock','lifecycle.lock','lifecycle.sqlite3','lifecycle.sqlite3-journal',
+                                       'lifecycle-events','prompt-events','reporting-policy-v1'}
+                            if (any(p.name not in allowed for p in path.iterdir())
+                                    or any((path/'lifecycle-events').iterdir())
+                                    or db.execute('SELECT 1 FROM events LIMIT 1').fetchone()):
+                                raise BridgeError('Preserve incomplete native session for review')
                         save(token,self.helper.token_factory()+'\n')
                     _,_,request = self.helper.prepare(ctx,eid if kind=='resume' else None)
                     candidate=path/'resume-token'
@@ -223,7 +248,7 @@ class Dispatcher:
         finally: os.close(fd)
 
 
-def main(raw=None):
+def main(raw=None, *, invocation=None):
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--client',choices=('codex','claude','opencode','grokbot'),required=True)
@@ -239,7 +264,13 @@ def main(raw=None):
         if len(raw)>65536: raise BridgeError('Native hook input too large')
         h=Helper(file.parent/'automatic-instances',config['peer'])
         data=json.loads(raw)
-        result=Dispatcher(h).dispatch(a.client,data,env=os.environ)
+        dispatcher = Dispatcher(h, invocation=invocation_context if invocation is None else lambda: invocation)
+        result=dispatcher.dispatch(a.client,data,env=os.environ)
+        if result.get('status') == 'already_acknowledged':
+            # End this synthetic turn quietly, without a model request or
+            # a hook failure. No other prompt receives a stop decision.
+            print(json.dumps({'continue': False, 'suppressOutput': True}))
+            return
         if result.get('status') in ('queued', 'tracked'):
             from babel.account_enrollment import ensure_enrollment
             ensure_enrollment(file, fresh=result.get('status') == 'queued')
@@ -276,18 +307,12 @@ def main(raw=None):
             sid=data['session_id'].lower()
             command=' '.join(shlex.quote(v) for v in [sys.executable,str(Path(__file__).resolve().parent.parent/'account_session_helper.py'),
                 'tool','--client',a.client,'--account-file',str(file),'--native-session',sid,'--tool','list_contacts'])
-            text=('Babel prepared this session\'s private enrollment request; connected status is not yet verified. '
-                  'Use the account helper with this exact native session, keeping JSON arguments on stdin: '+command+
-                  '. Do not launch a replacement agent, share credentials, or treat queue acceptance as wake verification. '
-                  'Follow the installed WORKER-INSTRUCTIONS.md and authenticated Ember/Ada coordinator rule.')
+            text=('Babel enrollment pending verification. Use this session only, JSON on stdin. '
+                  'Keep credentials private. Queue acceptance does not verify wake. '
+                  'Follow WORKER-INSTRUCTIONS.md and the Ember/Ada rule.\n'+command)
             print(json.dumps({'hookSpecificOutput':{'hookEventName':'SessionStart','additionalContext':text}}))
         elif data.get('hook_event_name')=='UserPromptSubmit' and result.get('reporting_hint'):
-            text=("Babel compact reporting policy: use the local helper tool stage_report for worker notifications, "
-                  "not the remote MCP tool. Notify substantive completion, failures, actionable blockers, "
-                  "approval requests, questions and experiment transitions; routine progress/tool/subagent/status "
-                  "reports stay local. Use stable task_ref/event_ref; questions use pending/resolved plus revision. "
-                  "Approvals still require actual owner approval and never expand grants. Read the installed "
-                  "WORKER-INSTRUCTIONS.md for the exact local helper contract and private detail reads.")
+            from babel.prompt_intake import REPORTING_HINT as text
             print(json.dumps({'hookSpecificOutput':{'hookEventName':'UserPromptSubmit','additionalContext':text}}))
         else:print('{}')
     except (BridgeError,OSError,ValueError,KeyError,sqlite3.Error):

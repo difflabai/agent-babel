@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 
 from account_session_helper import Helper, private
 from babel.account_bootstrap import local_key, UUID, OPENCODE_SESSION
@@ -27,10 +28,20 @@ from babel.native_receiver import Native, NativeUnavailable, NativeRejected
 COORDINATORS = {'bits255.dots.ada_20261002', 'bits255.grokbot.grok_20261002'}
 ROTATION = ('resume-token', 'resume-event.json', 'rotation-journal.json', 'token.pending')
 POLL_SECONDS = 20
+AUTH_RETRY_SECONDS = 20  # Doubles; a new session's enrollment takes seconds.
+MAX_AUTH_RETRY_SECONDS = 3600
+MAX_SUBMISSIONS = 8192
+# A validated entry (including its maximum-length ID) takes under 512 bytes
+# in our JSON encoding. The byte cap also bounds malformed input before parse.
+MAX_LEDGER_BYTES = MAX_SUBMISSIONS * 512
 
 
 class Deferred(RuntimeError):
     """Not enrolled, rotating, already watched or unavailable; no mutation."""
+
+
+class InboxAuthorizationRejected(Deferred):
+    """The gateway rejected a read-only poll using this credential."""
 
 
 class Quarantined(RuntimeError):
@@ -93,6 +104,39 @@ def account(path):
     return path.parent, helper
 
 
+class AuthRetry:
+    """Back off a rejected credential; a rotated one is tried immediately."""
+    def __init__(self):
+        self.digest, self.until, self.delay = None, 0, 0
+
+    def check(self, digest):
+        if digest == self.digest and time.monotonic() < self.until:
+            raise InboxAuthorizationRejected('Waiting to retry inbox authorization')
+
+    def reject(self, digest):
+        self.delay = min(MAX_AUTH_RETRY_SECONDS, self.delay * 2) if digest == self.digest else AUTH_RETRY_SECONDS
+        self.digest, self.until = digest, time.monotonic() + self.delay
+
+
+def finish_rotation(helper, client, sid, retry):
+    """Commit a resume the operator accepted, so its queued mail can be read."""
+    ctx = {'client': client, 'native_id': sid}
+    path = helper.root / (client + '-auto_' + local_key(helper.peer, ctx))
+    candidate = path / 'resume-token'
+    if not candidate.exists():
+        return
+    private(candidate)
+    digest = hashlib.sha256(candidate.read_text().strip().encode()).hexdigest()
+    retry.check(digest)
+    try:
+        helper.commit_accepted_resume(path, ctx)
+    except HTTPError as error:
+        if error.code not in (401, 403):
+            raise
+        retry.reject(digest)
+        raise InboxAuthorizationRejected('Resumed credential unavailable') from None
+
+
 class Mailbox:
     def __init__(self, config_root, helper, sid, *, client='codex'):
         if client not in ('codex', 'claude', 'opencode', 'grokbot'):
@@ -125,6 +169,13 @@ class Mailbox:
             if not self.path.exists():
                 raise Deferred('Session bootstrap pending')
             private(self.path, True)
+            if (not (self.path / 'trusted-enrollment.json').exists()
+                    and not (self.path / 'trusted-enrollment.json').is_symlink()
+                    and not (self.path / 'token').exists() and not (self.path / 'token').is_symlink()
+                    and any((self.path / p).exists() for p in ('lifecycle.sqlite3', 'prompt-events'))):
+                # A hook can precede explicit setup in an already running CLI.
+                # Polling must not prepare, enroll or renew that mailbox.
+                raise Deferred('Session bootstrap pending')
             manifest = read_json(self.path / 'trusted-enrollment.json', 4096)
             if manifest.get('native_id') != sid:
                 raise ValueError('Native mailbox mismatch')
@@ -144,8 +195,13 @@ class Mailbox:
         self.check()
         # Explicit committed credential prevents verification/rotation in a poll.
         options = {} if timeout is None else {'timeout': timeout}
-        result = self.helper.call(self.path, name, args, credential=self.path / 'token',
-                                  expected_digest=self.digest, **options)
+        try:
+            result = self.helper.call(self.path, name, args, credential=self.path / 'token',
+                                      expected_digest=self.digest, **options)
+        except HTTPError as error:
+            if name in ('list_contacts', 'receive_messages') and error.code in (401, 403):
+                raise InboxAuthorizationRejected('Inbox authorization unavailable') from None
+            raise
         self.check()
         return result
 
@@ -155,7 +211,11 @@ def fingerprint(row):
     return hashlib.sha256(json.dumps({name: row.get(name) for name in names}, sort_keys=True).encode()).hexdigest()
 
 
-def notice(box, mid, claim):
+def wake_claim(box, mid):
+    return 'wake_' + hashlib.sha256((box.participant + ':' + box.sid + ':' + mid).encode()).hexdigest()
+
+
+def notice(box, mid, claim, *, legacy=False):
     import shlex
     if box.client == 'opencode':
         return ('Babel mailbox notification for ' + box.participant + '. Message ID: ' + mid +
@@ -168,30 +228,72 @@ def notice(box, mid, claim):
     command = shlex.join([sys.executable, helper, 'tool', '--client', box.client, '--account-file',
                           str(box.root / 'trusted-account.json'), '--native-session', box.sid,
                           '--tool', 'claim_message'])
-    return ('Babel mailbox notification for ' + box.participant + '. Message ID: ' + mid +
-            '. Reserved claim ID: ' + claim + '. Renew this EXACT claim using ' + command +
+    prefix = ('Babel mailbox notification for ' + box.participant + '. Message ID: ' + mid +
+              '. Reserved claim ID: ' + claim)
+    if not legacy:
+        return (prefix + '. Renew via ' + command +
+                ' (JSON stdin: message_id, claim_id). Skip claimed:false. Read authenticated source and text, '
+                'then acknowledge_message with both IDs. Apply Ember/Ada rules. Reply in-thread with reply_to. '
+                'Receipt is not completion.')
+    # Notices already in the Codex queue must still match *exactly* after
+    # an upgrade. Never weaken the ledger and authenticated receipt checks.
+    return (prefix + '. Renew this EXACT claim using ' + command +
             ', with message_id and claim_id as JSON on stdin. If claimed is false, skip it. '
             'Read authenticated sender, acknowledge receipt with the same claim ID, then handle '
             'under the existing Ember/Ada coordinator rule and permissions. Reply in the same '
             'conversation with reply_to. Receipt is not task completion.')
 
 
+def acknowledged_notice(helper, sid, prompt):
+    """A final read-only check for a notice that raced the idle check.
+
+    Only an exact locally submitted notice with a matching authenticated
+    receipt can be suppressed. A lease expiry says nothing about receipt.
+    On failure leave the original renew-and-read path available to the agent.
+    """
+    match = re.match(r'Babel mailbox notification for (\S+)\. Message ID: (\S+)\. Reserved claim ID: ', prompt)
+    if not match:
+        return False
+    try:
+        participant, mid = match.groups()
+        identifier(mid)
+        box = Mailbox(helper.root.parent, helper, sid)
+        claim = wake_claim(box, mid)
+        if participant != box.participant or (prompt != notice(box, mid, claim) and
+                                               prompt != notice(box, mid, claim, legacy=True)):
+            return False
+        ledger = read_json(box.path / 'account-wake-state.json', MAX_LEDGER_BYTES)
+        if (ledger['schema_version'] != 1 or ledger['native_id'] != sid
+                or ledger['participant'] != participant):
+            return False
+        # An idle thread can consume queue input before the CLI returns.
+        item = ledger['submissions'][mid]
+        if item['state'] not in ('submitting', 'accepted') or item['claim_id'] != claim:
+            return False
+        latest = box.call('message_status', {'message_id': mid}, timeout=1)['message']
+        return (latest['status'] == 'acknowledged' and latest['id'] == mid
+                and latest['recipient'] == participant and fingerprint(latest) == item['fingerprint'])
+    except Exception:
+        return False
+
+
 class Delivery:
     def __init__(self, box, native, *, state_path=None):
         self.box, self.native = box, native
         self.path = state_path or box.path / 'account-wake-state.json'
+        self.scan_path = self.path.with_suffix('.scan.json')
         self.state = {'schema_version': 1, 'native_id': box.sid,
                       'participant': box.participant, 'submissions': {}}
         if self.path.exists() or self.path.is_symlink():
-            state = read_json(self.path)
+            state = read_json(self.path, MAX_LEDGER_BYTES)
             if set(state) != set(self.state) or any(state[k] != self.state[k] for k in
                                                    ('schema_version', 'native_id', 'participant')):
                 raise Quarantined('Retain mismatched delivery ledger')
-            if not isinstance(state['submissions'], dict) or len(state['submissions']) > 8192:
+            if not isinstance(state['submissions'], dict) or len(state['submissions']) > MAX_SUBMISSIONS:
                 raise Quarantined('Delivery ledger capacity reached')
             for mid, item in state['submissions'].items():
                 identifier(mid)
-                claim = 'wake_' + hashlib.sha256((box.participant + ':' + box.sid + ':' + mid).encode()).hexdigest()
+                claim = wake_claim(box, mid)
                 if (not isinstance(item, dict) or set(item) != {'state', 'claim_id', 'fingerprint'}
                         or item.get('state') != 'accepted' or item.get('claim_id') != claim
                         or not re.fullmatch(r'[a-f0-9]{64}', str(item.get('fingerprint')))):
@@ -225,31 +327,59 @@ class Delivery:
         contacts = box.call('list_contacts', {})['contacts']
         from babel.account_introduction import ensure_introduction
         ensure_introduction(box, contacts)
+        # Codex drains its native queue only after the current turn. Keep
+        # mail visible to an agent polling during that turn, without taking
+        # a lease or advancing the cursor past work it may still need.
+        if box.client == 'codex' and metadata['status'] != 'idle':
+            return 0
         routes = {(row['recipient'], row['conversation_id']) for row in contacts
                   if row['recipient'] in COORDINATORS}
-        submitted, cursor = 0, 0
+        # Keep scan progress separate from the delivery ledger. Reaching the
+        # end wraps to earlier drafts approved late or rows previously claimed.
+        start = 0
+        repair_hint = False
+        if self.scan_path.exists() or self.scan_path.is_symlink():
+            try:
+                position = read_json(self.scan_path, 64)
+            except (ValueError, UnicodeError):
+                position = None
+            if type(position) is int and 0 <= position < 2**63:
+                start = position
+            else:
+                # The delivery ledger still prevents duplicate submission.
+                repair_hint = True
+        submitted, after = self.scan(routes, metadata, deadline, start)
+        if after != start or repair_hint:
+            write_json(self.scan_path, after)
+        return submitted
+
+    def scan(self, routes, metadata, deadline, cursor):
+        box = self.box
+        submitted = 0
         for _ in range(20):
             if time.monotonic() >= deadline:
-                return submitted
+                return submitted, cursor
             rows = box.call('receive_messages', {'limit': 50, 'after': cursor})['messages']
             if not isinstance(rows, list) or len(rows) > 50:
                 raise ValueError('Invalid inbox page')
-            for row in rows:
+            for index, row in enumerate(rows, 1):
                 if time.monotonic() >= deadline:
-                    return submitted
+                    return submitted, cursor
                 seq = row.get('seq')
                 if type(seq) is not int or seq <= cursor or row.get('recipient') != box.participant:
                     raise ValueError('Inbox context mismatch')
-                cursor = seq
+                previous, cursor = cursor, seq
                 mid = identifier(row['id'])
                 if mid in self.previous or mid in self.state['submissions']:
                     continue
                 if (row['source'], row['conversation_id']) not in routes:
                     continue
-                if len(self.state['submissions']) >= 8192:
+                if len(self.state['submissions']) >= MAX_SUBMISSIONS:
                     raise Quarantined('Delivery ledger full; retain history')
-                self.native.metadata(box.sid)  # No claiming closed threads.
-                claim = 'wake_' + hashlib.sha256((box.participant + ':' + box.sid + ':' + mid).encode()).hexdigest()
+                current = self.native.metadata(box.sid)  # No claiming closed threads.
+                if box.client == 'codex' and current['status'] != 'idle':
+                    return submitted, previous
+                claim = wake_claim(box, mid)
                 fp = fingerprint(row)
                 item = {'state': 'reserving', 'claim_id': claim, 'fingerprint': fp}
                 self.state['submissions'][mid] = item
@@ -286,15 +416,20 @@ class Delivery:
                     # the stable claim remains reserved, never acknowledged.
                     del self.state['submissions'][mid]
                     self.persist()
-                    return submitted
+                    return submitted, previous
                 item['state'] = 'accepted'
                 self.persist()
                 submitted += 1
+                # One wake may handle several messages. Re-read the inbox
+                # after Codex is idle again instead of queuing a batch.
+                if box.client == 'codex':
+                    end_of_inbox = index == len(rows) and len(rows) < 50
+                    return submitted, 0 if end_of_inbox else cursor
                 if submitted >= 3:
-                    return submitted
+                    return submitted, cursor
             if len(rows) < 50:
-                return submitted
-        return submitted
+                return submitted, 0
+        return submitted, cursor
 
 
 class Receiver:
@@ -305,9 +440,12 @@ class Receiver:
         self.status_file = self.root / ('account-wake-status.json' if client == 'codex' else client + '-account-wake-status.json')
         self.pool = ThreadPoolExecutor(max_workers=workers)
         self.workers = workers
+        self.rejected_inboxes = {}
         self.futures, self.due, self.statuses = {}, {}, {}
 
     def deliver(self, sid):
+        retry = self.rejected_inboxes.setdefault(sid, AuthRetry())
+        finish_rotation(self.helper, self.client, sid, retry)
         box = Mailbox(self.root, self.helper, sid, client=self.client)
         with ExitStack() as stack:
             stack.enter_context(locked(box.path / 'account-wake.lock'))
@@ -316,7 +454,17 @@ class Receiver:
                 if (box.path / name).exists() or (box.path / name).is_symlink():
                     stack.enter_context(locked(box.path / name, create=False))
             native = self.native_factory(self.native.path, self.native.identity)
-            return Delivery(box, native).step()
+            delivery = Delivery(box, native)
+            # Each loaded session has at most one in-flight delivery. A genuine
+            # credential rotation can resume polling at the normal cadence.
+            retry.check(box.digest)
+            try:
+                submitted = delivery.step()
+            except InboxAuthorizationRejected:
+                retry.reject(box.digest)
+                raise
+            self.rejected_inboxes.pop(sid, None)
+            return submitted
 
     def tick(self):
         # Retry existing native evidence even while a new mailbox awaits auth.
@@ -331,6 +479,8 @@ class Receiver:
                 try:
                     future.result()
                     state = 'watching'
+                except InboxAuthorizationRejected:
+                    state = 'waiting_for_auth'
                 except Deferred:
                     state = 'waiting'
                 except Quarantined:
@@ -347,6 +497,7 @@ class Receiver:
         for sid in set(self.due) - active - set(self.futures):
             self.due.pop(sid, None)
             self.statuses.pop(sid, None)
+            self.rejected_inboxes.pop(sid, None)
             changed = True
         # Submit only available worker slots. A slow inbox cannot monopolize a
         # whole cycle or build an unbounded executor backlog.

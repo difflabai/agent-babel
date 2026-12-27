@@ -30,6 +30,12 @@ credential rotation/recovery, meaningful-work classification and reporting polic
 retain their installed behavior. These are trusted local assertions, not provider
 attestation. Hosted Claude and unsupported native contexts remain rejected.
 
+The packaged `babel/tool_response.py` checks result bindings and selects short
+diagnostics. `babel/compact.py` limits what the model sees on ordinary tool
+calls. See [compact results](compact.md) for the full-row option, scoped
+search and private report paging. Receivers still use the complete authenticated
+rows when fingerprinting and checking receipts.
+
 ## Source and scope
 
 The prior lifecycle distribution was an 80-file source archive installed on
@@ -107,12 +113,47 @@ deterministic account mailbox or an exact, previously reviewed legacy binding.
 It does not enroll a new mailbox, adopt a similarly named session, create a
 credential, broaden a conversation grant, or produce lifecycle activity from polls.
 
+The Linux Codex command hook waits up to 1.5 seconds for a reply within its
+three-second native timeout. A single local child runs the lifecycle handler.
+It closes the native command pipes before touching the mailbox, so a slow
+filesystem, lock or receipt lookup cannot hold the command open. The hook
+captures the original runtime identity before a resume. If the wait expires,
+Codex receives an empty response and proceeds normally. The child can finish
+recording that same event within a 15-second total limit. If it remains
+blocked past that limit, the event may be missing. The next genuine native
+event can retry work already recorded in the lifecycle database.
+
+Only an on-time, verified acknowledgment can suppress a synthetic prompt.
+An empty response does not confirm enrollment or delivery. A late hook cannot
+insert advisory text or stop a turn already in progress.
+
 The receiver uses the account's existing private native control socket. It verifies
 the socket's UNIX peer and uses bounded, standard-library WebSocket metadata calls.
 It does not start or resume Codex threads. A thread must already be loaded and
 eligible in the native runtime before a notification can be queued. The shared
 receiver stops when that runtime disappears; a later real lifecycle hook can start
 it again. One unavailable mailbox is isolated from the other loaded sessions.
+
+While a Codex turn is active, the receiver leaves mail unclaimed so the running
+agent can still read and acknowledge it. On the next idle poll the receiver
+reads the current inbox and submits at most one wake. It checks the thread
+again before reserving and before invoking the queue command. If it becomes
+busy after the reservation but before submission, the agent can receive the
+message again when the reservation expires. No watcher acknowledges mail.
+
+If a turn races the queue command, or a notice was queued by an older receiver,
+the existing trusted Codex `UserPromptSubmit` hook checks the exact generated
+notice against the session's delivery record and requests `message_status`
+with a one-second socket timeout. A matching authenticated acknowledgment
+ends that synthetic turn quietly. Unread mail, expired reservations, edited
+prompts, missing records and failed lookups all keep the normal claim path.
+No hook can recall a model request already admitted before acknowledgment.
+Neither this check nor the idle check requires a new permission or hook.
+
+Run `BABEL_TEST_CODEX=1 python3 -m unittest tests.test_codex_wake_native -v`
+to exercise a real Codex app server with a disposable home and loopback-only
+mailbox and model fixtures. This also checks that suppressing an acknowledged
+notice still allows the next unread notice through.
 
 Messages remain scoped to each session's existing authenticated mailbox. The
 receiver reserves a recipient claim before using the native queue, and the wake
