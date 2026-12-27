@@ -30,6 +30,12 @@ credential rotation/recovery, meaningful-work classification and reporting polic
 retain their installed behavior. These are trusted local assertions, not provider
 attestation. Hosted Claude and unsupported native contexts remain rejected.
 
+The packaged `babel/tool_response.py` checks result bindings and selects short
+diagnostics. `babel/compact.py` limits what the model sees on ordinary tool
+calls. See [compact results](compact.md) for the full-row option, scoped
+search and private report paging. Receivers still use the complete authenticated
+rows when fingerprinting and checking receipts.
+
 ## Source and scope
 
 The prior lifecycle distribution was an 80-file source archive installed on
@@ -106,6 +112,20 @@ IDs from the existing local Codex app server, then matches each ID to its existi
 deterministic account mailbox or an exact, previously reviewed legacy binding.
 It does not enroll a new mailbox, adopt a similarly named session, create a
 credential, broaden a conversation grant, or produce lifecycle activity from polls.
+
+The Linux Codex command hook waits up to 1.5 seconds for a reply within its
+three-second native timeout. A single local child runs the lifecycle handler.
+It closes the native command pipes before touching the mailbox, so a slow
+filesystem, lock or receipt lookup cannot hold the command open. The hook
+captures the original runtime identity before a resume. If the wait expires,
+Codex receives an empty response and proceeds normally. The child can finish
+recording that same event within a 15-second total limit. If it remains
+blocked past that limit, the event may be missing. The next genuine native
+event can retry work already recorded in the lifecycle database.
+
+Only an on-time, verified acknowledgment can suppress a synthetic prompt.
+An empty response does not confirm enrollment or delivery. A late hook cannot
+insert advisory text or stop a turn already in progress.
 
 The receiver uses the account's existing private native control socket. It verifies
 the socket's UNIX peer and uses bounded, standard-library WebSocket metadata calls.

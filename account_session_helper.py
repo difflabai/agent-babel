@@ -1,42 +1,40 @@
 #!/usr/bin/env python3
-"""Opt-in Pop account helper. Private token, no per-session name/enrollment UI.
-
-The pinned operator collector submits trusted-enrollment.json (digest only).
-This program is not installed/enabled by this patch. Existing babel-instance
-mailboxes and files are never modified. Same-UID processes are trusted together.
-"""
+"""Opt-in account helper. Credentials stay local. Same-UID processes are trusted together."""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
-import pwd
 import secrets
-import ssl
 import stat
 import sys
 import tempfile
 import threading
 from urllib.error import HTTPError
-from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
-from babel.account_bootstrap import context, local_key, PEERS, NATIVE
+from babel.account_bootstrap import cli_context, context, local_key, NATIVE
+from babel.account_peers import approved_owner
 from babel.core import BridgeError
+from babel.compact import encode, present
+from babel.tool_response import decode, INVALID, ToolFailure, tool_hint
 
 BASE='https://babel.255bits.com/mcp/v1'
 TOOLS=frozenset(('list_contacts','stage_message','receive_messages','claim_message','acknowledge_message','message_status','bridge_history','stage_report','read_report'))
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self,*args,**kwargs):return None
 
 
 _http=threading.local()
 
 
 def http_opener():
+    # Native lifecycle hooks prepare local metadata without making a request.
+    # Avoid loading the TLS and HTTP client stack on every tool-use hook.
+    import ssl
+    from urllib.request import build_opener, HTTPRedirectHandler, HTTPSHandler
+
     # Receivers poll for weeks. Loading the CA bundle for every request costs
     # more CPU than the request itself, so keep one opener per thread.
     if not hasattr(_http,'opener'):
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self,*args,**kwargs):return None
         _http.opener=build_opener(NoRedirect(),HTTPSHandler(context=ssl.create_default_context()))
     return _http.opener
 
@@ -120,7 +118,7 @@ def bind_reviewed(helper, config_dir, ctx):
 
 class Helper:
     def __init__(self, root, peer, *, token_factory=None):
-        if peer not in PEERS or pwd.getpwuid(os.getuid()).pw_name!=peer.split('@')[0]:
+        if not approved_owner(peer):
             raise BridgeError('Automatic worker account is not approved',403)
         self.root,self.peer=Path(root),peer
         self.token_factory=token_factory or (lambda:secrets.token_hex(32))
@@ -265,16 +263,18 @@ class Helper:
         token=credential.read_text().strip()
         if expected_digest is not None and hashlib.sha256(token.encode()).hexdigest()!=expected_digest:
             raise BridgeError('Pinned session credential changed',403)
+        from urllib.request import Request
         data={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':tool,'arguments':args}}
-        req=Request(BASE,data=json.dumps(data).encode(),headers={'Authorization':'Bearer '+token,
+        req=Request(BASE,data=encode(data).encode(),headers={'Authorization':'Bearer '+token,
             'Content-Type':'application/json','Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'})
         try:
             with http_opener().open(req,timeout=timeout) as response:payload=json.load(response)
         except HTTPError as error:
             error.close()  # The exception owns the socket; callers need only its code.
             raise
-        if 'error' in payload or payload['result'].get('isError'):raise BridgeError('Authenticated Babel helper call failed')
-        return json.loads(payload['result']['content'][0]['text'])
+        except (ValueError,RecursionError):
+            raise ToolFailure(INVALID) from None
+        return decode(tool,args,payload)
 
     def verify(self,path,credential):
         import fcntl
@@ -302,10 +302,65 @@ class Helper:
         return {'verified':True,'contacts':contacts}
 
 
+def connect(account_file, client):
+    """Explicit setup from this running CLI. Never infer a turn or resume."""
+    import sqlite3
+    import time
+    from babel.account_enrollment import (Configuration, SSHTransport, accepted_reply, read_json,
+                                          receipt, validate_request, IDLE,
+                                          OperatorRejected, TransportUnavailable)
+    from babel.lifecycle_dispatcher import Dispatcher
+    from babel.native_lifecycle import event_key
+    ctx = cli_context(client)
+    config = Configuration(account_file)
+    if not config.enabled:
+        raise BridgeError('Account enrollment disabled')
+    helper = Helper(config.instances, config.peer)
+    bind_reviewed(helper, config.root, ctx)
+    try:
+        path = helper.path(ctx)
+    except SessionNotPrepared:
+        path = None
+    if path and (path / 'token').is_file():
+        try:
+            return {'verified': True, 'contacts': helper.call(path, 'list_contacts', {})['contacts']}
+        except HTTPError as exc:
+            if exc.code not in (401, 403) or helper.legacy or (path / 'resume-token').exists():
+                raise
+    if helper.legacy:
+        raise BridgeError('Reviewed legacy operator mapping required')
+    # Share the startup lock, immutable evidence and receipt with the native
+    # dispatcher. Otherwise later turns look like bare events to the drainer.
+    try:
+        Dispatcher(helper).prepare_cli(client)
+    except sqlite3.Error:
+        raise BridgeError('Native enrollment journal unavailable') from None
+    path = helper.path(ctx)
+    event = path / 'lifecycle-events' / (event_key(ctx['event_id'])[7:] + '.json')
+    credential = path / 'token'
+    private(credential)
+    digest = hashlib.sha256(credential.read_text().strip().encode()).hexdigest()
+    now = time.time()
+    request = validate_request(config.peer, path.name, event, read_json(event), now)
+    current = Configuration(account_file)
+    if (not current.enabled or current.peer != config.peer or current.scoped != config.scoped
+            or any(request[k] != v for k, v in ctx.items()) or request['sha256'] != digest
+            or now - request['observed_at'] >= IDLE or (path / 'resume-token').exists()):
+        raise BridgeError('Native startup evidence unavailable')
+    transport = SSHTransport(config.home, scoped=config.scoped)
+    try:
+        reply = transport.submit(config.peer, request)
+        accepted_reply(config.peer, request, reply, time.time())
+        receipt(event, request)
+    except (OperatorRejected, TransportUnavailable):
+        raise BridgeError('Native enrollment unavailable') from None
+    return helper.verify(path, credential)
+
+
 def main():
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=('bootstrap','tool'))
+    p.add_argument('action',choices=('bootstrap','tool','connect'))
     p.add_argument('--client',choices=('codex','claude','cursor','opencode','grokbot'),required=True)
     p.add_argument('--account-file',required=True,help='Owned private one-time account config, not a secret')
     p.add_argument('--hook-context',action='store_true',help='Read actual Claude/Cursor SessionStart JSON on stdin')
@@ -315,6 +370,13 @@ def main():
     p.add_argument('--native-session',help='Actual Claude/Cursor context captured by its account-local startup hook')
     a=p.parse_args()
     try:
+        if a.action=='connect':
+            if (a.native_session is not None or a.legacy_instance is not None or a.hook_context
+                    or a.resume_event is not None or a.tool is not None):
+                p.error('connect uses only the current native CLI environment')
+            result = connect(a.account_file, a.client)
+            print(encode({'verified': result['verified'], **present('list_contacts', {}, lambda _: result)}))
+            return
         config=Path(a.account_file);private(config)
         if config.stat().st_size>4096:raise BridgeError('Account configuration too large')
         cfg=json.loads(config.read_text())
@@ -348,14 +410,20 @@ def main():
             if not a.tool:raise BridgeError('Select a helper tool')
             path=helper.path(ctx)
             if not (path/'token').exists():raise SessionNotPrepared()
-            result=helper.call(path,a.tool,data)
+            result=present(a.tool,data,lambda args:helper.call(path,a.tool,args))
             from babel.reporting import with_reporting_policy
-            result=with_reporting_policy(path,result)
-        print(json.dumps(result))
+            result=with_reporting_policy(path,result,compact=data.get('compact',True))
+        print(encode(result))
     except SessionNotPrepared:
+        if a.client in ('codex', 'claude'):
+            p.exit(2,'No mailbox yet. Run ~/.local/bin/babel-instance setup --client '+a.client+' in this session. No session state was created.\n')
         p.exit(2,'Babel native session is not prepared; its trusted startup hook must prepare it. No session state was created.\n')
-    except (BridgeError,OSError,ValueError,KeyError):
+    except (BridgeError,OSError,ValueError,KeyError,RecursionError) as error:
         # Never dump exception URLs, tokens, config, headers or provider payloads.
+        if a.action=='connect':
+            p.exit(2,'Babel setup unavailable. Check the current CLI, enrollment and native resume after expiry.\n')
+        hint=tool_hint(error) if a.action=='tool' else None
+        if hint:p.exit(2,hint+'\n')
         p.exit(2,'Babel account helper failed; preserve its existing instance and private enrollment request.\n')
 
 if __name__=='__main__':main()

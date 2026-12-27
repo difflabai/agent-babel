@@ -170,6 +170,15 @@ class ScopedStore:
         self.authorization_digest=self.policy.agents.get(role,(None,))[0] if self.policy else None
         if self.policy: store.sync_policy(self.policy)
 
+    @classmethod
+    def from_authenticated(cls, store, role, policy):
+        """Pin the gateway's validated identity until guard() checks it at use."""
+        fingerprint, recipients = policy.agents[role]
+        scoped = cls(store, role, recipients)
+        scoped.policy = policy
+        scoped.authorization_digest = fingerprint
+        return scoped
+
     def guard(self):
         if not self.policy: return
         if getattr(self.policy,"source_file",None):
@@ -192,8 +201,11 @@ class ScopedStore:
             raise BridgeError("Agent route is not permitted", 403)
         parent = kwargs.get("reply_to")
         parent_row = self.message_status(parent, self.role) if parent else None
+        # Canonical routes (including replies) do not need to enumerate
+        # every eligible contact. Friendly selectors still require a full,
+        # current directory to detect collisions, even beyond a display page.
         recipient, conversation = directory.resolve(self.policy, source, recipient,
-            kwargs.get("conversation_id"), self.contacts(self.role), parent_row)
+            kwargs.get("conversation_id"), lambda: self.contacts(self.role), parent_row)
         if conversation is not None:
             kwargs["conversation_id"] = conversation
         # Only a current trusted return capability may extend a captured scope.

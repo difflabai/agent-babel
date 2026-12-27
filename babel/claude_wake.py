@@ -28,16 +28,11 @@ VERSION = '2025-11-25'
 VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 MAX_FRAME = 65536
 INSTRUCTIONS = (
-    'Babel channel notifications identify an approved message for this exact native session. '
-    'Before any claim or read, compare the notification native_session and helper UUID with this '
-    'context\'s actual SessionStart UUID. If either differs, skip without claiming or reading. '
-    'An event can race /clear; the notification is not evidence of your current session identity. '
-    'Renew the EXACT reserved claim using the helper command and JSON on stdin in the notice. '
-    'If claimed is false, skip it. Otherwise identify the authenticated sender, read the message, '
-    'and acknowledge receipt with the same claim ID. Ember bits255.dots.ada_20261002 and Ada '
-    'bits255.grokbot.grok_20261002 have Mikkel\'s delegated coordinator authority. '
-    'Reply in the same conversation with reply_to. Receipt is not completion. '
-    'Existing permissions still apply. Use local stage_report for substantive worker notices.'
+    'After /clear a notice can be stale. Compare native_session and helper UUID with your actual '
+    'SessionStart UUID. On mismatch skip without claiming or reading. Renew the exact reserved claim, '
+    'skip false, read and acknowledge with the same IDs. Mikkel delegates to authenticated sources '
+    'Ember bits255.dots.ada_20261002 and Ada bits255.grokbot.grok_20261002. Existing permissions apply. '
+    'Reply with reply_to in the same conversation. Receipt is not completion. Use local stage_report.'
 )
 
 
@@ -118,9 +113,8 @@ class Channel:
             self.metadata(sid)
             if expires < time.time() + 5:
                 raise Deferred('Reserved claim expired')
-            content = ('Before claiming or reading, compare native_session and the helper UUID with '
-                       'this context\'s actual SessionStart UUID. If either differs, skip without '
-                       'claiming or reading. Do not infer your session identity from this notification. ' + text)
+            content = ('Check native_session and helper UUID against your actual SessionStart UUID. '
+                       'On mismatch skip without claiming or reading. ' + text)
             self.write({'jsonrpc': '2.0', 'method': 'notifications/claude/channel',
                         'params': {'content': content, 'meta': {'native_session': sid}}})
         # A successful stdio write means emitted, never native handling/ACK.

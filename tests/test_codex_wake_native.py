@@ -1,5 +1,6 @@
 """Opt in with BABEL_TEST_CODEX=1. No production home, provider or mailbox."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -123,8 +124,18 @@ class NativeQueueTests(unittest.TestCase):
                     helper = Helper(config / 'automatic-instances', 'mikkel@pop-os')
                     helper.prepare({'client': 'codex', 'native_id': sid, 'kind': 'bootstrap', 'event_id': 'bootstrap:' + sid})
                     box = wake.Mailbox(config, helper, sid)
-                rpc('turn/start', {'threadId': sid, 'input': [{'type': 'text', 'text': 'Hold this synthetic turn.'}]})
-                self.assertTrue(busy.wait(8))
+                # Hold the lifecycle lock until the model fixture sees the
+                # request. Codex must get a timely hook response and the same
+                # native event must still reach disk after the lock clears.
+                (box.path / 'lifecycle.lock').touch(mode=0o600)
+                with open(box.path / 'lifecycle.lock', 'a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    rpc('turn/start', {'threadId': sid, 'input': [{'type': 'text', 'text': 'Hold this synthetic turn.'}]})
+                    self.assertTrue(busy.wait(8))
+                deadline = time.monotonic() + 5
+                while not list((box.path / 'lifecycle-events').glob('*.json')):
+                    self.assertLess(time.monotonic(), deadline, 'Codex hook lost the deferred event')
+                    time.sleep(.02)
                 self.assertEqual(native.metadata(sid)['status'], 'active')
                 with self.assertRaises(NativeRejected):
                     native.queue(sid, str(root), 'must not be admitted', time.time() + 120)

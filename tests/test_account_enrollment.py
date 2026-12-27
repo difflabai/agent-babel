@@ -302,6 +302,118 @@ class AccountEnrollmentTests(unittest.TestCase):
                 self.assertTrue(enroll.ensure_enrollment(self.account));spawn.assert_not_called()
         finally:os.close(fd)
 
+    def run_worker(self, config):
+        """Run the real inherited-lock entrypoint with a synthetic operator."""
+        config.prepare_state()
+        fd = os.open(config.state / 'run.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            argv = ['account_enrollment.py', '--account-file', str(self.account), '--lock-fd', str(fd)]
+            with patch.object(sys, 'argv', argv), patch.object(enroll, 'SSHTransport', return_value=self.transport):
+                enroll.main()
+        finally:
+            os.close(fd)
+
+    def test_fresh_work_during_ssh_is_drained_without_waiting_for_poll(self):
+        config = self.enabled()
+        first = self.event(1)
+        arrivals = []
+
+        def submit(peer, request, **kwargs):
+            if request == first[1]:
+                # Both hooks run after the singleton took its scan snapshot.
+                arrivals.append(self.event(1, kind='turn', observed=self.now))
+                arrivals.append(self.event(2))
+                for _ in arrivals:
+                    self.assertTrue(enroll.ensure_enrollment(self.account, fresh=True))
+            return self.accept(peer, request)
+
+        self.transport.submit.side_effect = submit
+        with patch.object(enroll.subprocess, 'Popen') as spawn:
+            self.run_worker(config)
+            spawn.assert_not_called()
+            self.assertFalse(enroll.ensure_enrollment(self.account))
+        self.assertEqual(self.calls[0], first[1])
+        self.assertCountEqual(self.calls, [request for _, request in [first, *arrivals]])
+        for path, request in [first, *arrivals]:
+            self.assertEqual(path.with_suffix('.receipt').read_text(), enroll.digest(request) + '\n')
+
+    def test_fresh_work_cannot_bypass_transport_backoff(self):
+        config = self.enabled()
+        first, _ = self.event()
+
+        def lost_reply(peer, request, **kwargs):
+            self.event(2)
+            self.assertTrue(enroll.ensure_enrollment(self.account, fresh=True))
+            raise enroll.TransportUnavailable('simulated timeout')
+
+        self.transport.submit.side_effect = lost_reply
+        with patch.object(enroll.subprocess, 'Popen') as spawn:
+            self.run_worker(config)
+            self.assertFalse(enroll.ensure_enrollment(self.account))
+            self.assertFalse(enroll.ensure_enrollment(self.account, fresh=True))
+            spawn.assert_not_called()
+        self.assertEqual(self.transport.submit.call_count, 1)
+        self.assertFalse(first.with_suffix('.receipt').exists())
+
+    def test_busy_worker_preserves_batch_limit_and_leaves_excess_ready_for_next_poll(self):
+        config = self.enabled()
+        self.event(1)
+
+        def submit(peer, request, **kwargs):
+            if not self.calls:
+                for index in range(2, enroll.BATCH + 3):
+                    self.event(index)
+                self.assertTrue(enroll.ensure_enrollment(self.account, fresh=True))
+            return self.accept(peer, request)
+
+        self.transport.submit.side_effect = submit
+        with patch.object(enroll.subprocess, 'Popen') as spawn:
+            self.run_worker(config)
+            self.assertEqual(len(self.calls), enroll.BATCH)
+            spawn.assert_not_called()
+            self.assertTrue(enroll.ensure_enrollment(self.account))
+            spawn.assert_called_once()
+        self.run_worker(config)
+        self.assertEqual(len({r['event_id'] for r in self.calls}), enroll.BATCH + 2)
+        self.assertEqual(len(self.calls), enroll.BATCH + 2)
+
+    def test_arrival_during_second_scan_allows_poll_but_does_not_loop(self):
+        config = self.enabled()
+        events = [self.event(1)]
+
+        def submit(peer, request, **kwargs):
+            if len(events) < 3:
+                events.append(self.event(len(events) + 1))
+                self.assertTrue(enroll.ensure_enrollment(self.account, fresh=True))
+            return self.accept(peer, request)
+
+        self.transport.submit.side_effect = submit
+        with patch.object(enroll.subprocess, 'Popen') as spawn:
+            self.run_worker(config)
+            self.assertEqual(self.calls, [r for _, r in events[:2]])
+            spawn.assert_not_called()
+            self.assertTrue(enroll.ensure_enrollment(self.account))
+            spawn.assert_called_once()
+        self.run_worker(config)
+        self.assertEqual(self.calls, [r for _, r in events])
+
+    def test_worker_rechecks_opt_out_before_followup_submission(self):
+        config = self.enabled()
+        _, first = self.event(1)
+
+        def submit(peer, request, **kwargs):
+            self.event(2)
+            self.assertTrue(enroll.ensure_enrollment(self.account, fresh=True))
+            self.enabled(False)
+            return self.accept(peer, request)
+
+        self.transport.submit.side_effect = submit
+        with patch.object(enroll.subprocess, 'Popen') as spawn:
+            self.run_worker(config)
+            spawn.assert_not_called()
+        self.assertEqual(self.calls, [first])
+
     def test_transport_arguments_are_fixed_and_request_is_metadata_json_stdin_only(self):
         _,r=self.event()
         with patch.dict(os.environ,{'BABEL_SESSION_TOKEN':'SENSITIVE','OPENAI_API_KEY':'PRIVATE'}),patch.object(enroll,'bounded_process',return_value=json.dumps(self.reply(r)).encode()) as run:
