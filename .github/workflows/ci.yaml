@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        python: ['3.10', '3.13']
+        python: ['3.10', '3.13', '3.15']
     steps:
       - name: Patch runner trust before checkout and dependency downloads
         run: |
@@ -40,9 +40,22 @@ jobs:
       - run: BABEL_DOMAIN=bridge.example.invalid docker compose -f compose.yaml -f compose.wake.yaml -f compose.oauth.yaml config --quiet
       - run: docker run --rm --network none --entrypoint python agent-babel:ci -c 'import os; assert os.getuid() == 10001; import babel.gateway'
       - run: docker build --pull --no-cache -f Dockerfile.oauth -t agent-babel:oauth-ci .
-      - run: docker run --rm --network none --entrypoint python agent-babel:oauth-ci -c 'import jwt, cryptography; import babel.oauth'
+      - name: Verify the OAuth image runtime and signed-token dependencies
+        run: |
+          docker run --rm --network none --entrypoint python agent-babel:oauth-ci -c '
+          import os, sys, jwt, cryptography
+          from cryptography.hazmat.primitives.asymmetric import rsa
+          import babel.oauth
+          assert os.getuid() == 10001
+          print(sys.version, jwt.__version__, cryptography.__version__)'
       - name: Check the default CA store in both images without network access
         run: |
           for image in agent-babel:ci agent-babel:oauth-ci; do
             docker run --rm -i --network none --entrypoint python "$image" - < tools/check_ca_store.py
           done
+      - name: Exercise signed OAuth and synthetic handoffs inside the candidate image
+        if: matrix.python == '3.15'
+        run: |
+          docker run --rm --read-only --network none --tmpfs /tmp \
+            --mount "type=bind,source=$PWD/tests,target=/app/tests,readonly" \
+            --entrypoint python agent-babel:oauth-ci -m unittest -v tests.test_oauth tests.test_synthetic
