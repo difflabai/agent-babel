@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from babel import account_wake as wake
+from babel.core import BridgeError
 from babel import native_receiver as native
 from tests.account_client_fixture import DispatcherTests, SID, TURN
 
@@ -140,6 +141,17 @@ class CodexWakeTests(AccountWakeFixture, unittest.TestCase):
         delivery.persist()
         self.assertFalse(wake.acknowledged_notice(self.helper, SID, prompt))
 
+    def test_pre_upgrade_notice_needs_the_same_exact_proof(self):
+        self.assertEqual(self.delivery().step(), 1)
+        mid = self.rows[0]['id']
+        old = wake.notice(self.box, mid, wake.wake_claim(self.box, mid), legacy=True)
+        self.assertLess(len(self.native.queue.call_args.args[2]), len(old))
+        self.assertFalse(wake.acknowledged_notice(self.helper, SID, old))
+        self.acked = True
+        self.assertTrue(wake.acknowledged_notice(self.helper, SID, old))
+        self.assertFalse(wake.acknowledged_notice(self.helper, SID, old + " extra"))
+        self.assertFalse(wake.acknowledged_notice(self.helper, SID2, old))
+
     def test_unread_expired_offline_or_changed_messages_do_not_stop_a_turn(self):
         self.assertEqual(self.delivery().step(), 1)
         prompt = self.native.queue.call_args.args[2]
@@ -257,6 +269,17 @@ class AccountWakeTests(AccountWakeFixture, unittest.TestCase):
             wake.Mailbox(self.config, self.helper, SID2)
         self.assertEqual(set(self.helper.root.iterdir()), before)
         self.assertFalse(list(self.config.rglob('*registration*')))
+        self.helper.call.assert_not_called()
+
+    def test_prompt_only_session_waits_for_setup_without_polling_or_issuing_credentials(self):
+        with self.assertRaisesRegex(BridgeError, 'bootstrap first'):
+            self.hook('UserPromptSubmit', sid=SID2, turn_id=TURN, prompt='Check the fixture.')
+        path = self.helper.path({'client':'codex','native_id':SID2})
+        before = set(path.iterdir())
+        with self.assertRaisesRegex(wake.Deferred, 'bootstrap pending'):
+            wake.Mailbox(self.config, self.helper, SID2)
+        self.assertEqual(set(path.iterdir()), before)
+        self.assertFalse((path/'token').exists())
         self.helper.call.assert_not_called()
 
     def test_duplicate_and_restart_only_queue_once_with_reserved_claim_and_no_peer_text(self):

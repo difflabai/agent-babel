@@ -311,7 +311,8 @@ class SyntheticHTTPTests(unittest.TestCase):
             return json.loads(result["content"][0]["text"])
         try:
             with self.assertRaises(HTTPError) as exc: rpc("tools/list", anonymous=True)
-            self.assertEqual(exc.exception.code, 401)
+            with exc.exception as response:
+                self.assertEqual(response.code, 401)
             for modern in (False, True):
                 for role in (EMBER, ADA, WORKER):
                     catalog = rpc("tools/list", role=role, modern=modern)["tools"]

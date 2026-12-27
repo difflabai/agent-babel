@@ -1,5 +1,8 @@
 # Agent Babel
 
+Deployment prerequisites for the 2026-10-21 CA incident, including every connecting
+client, are in [TLS trust](docs/tls-trust.md).
+
 A small, self-hosted message bridge for Ada / ChatGPT, Grokbot, and future adapters such as Muse. Babel stores only text deliberately placed in its queue. Messages default to drafts requiring exact-content human approval. An operator can enable automatic approval for all permitted participant messages or individual conversations.
 
 **Implemented:** invited owner/session identities with explicit conversation grants, durable SQLite messages, recipient claims and receipts, authenticated MCP tools, MCP 2 webhook events, a Grok routine wake adapter, and Docker deployment with a private approval console. **Not yet demonstrated:** a live Grok–Ada round trip. No production credentials, routines, subscriptions, public deployment, or application connections ship with this repository.
@@ -41,6 +44,14 @@ sequenceDiagram
 ```
 
 Without wake configuration, explicit inbox reads and copy/paste still work. There is no agent reply loop or automatic message generation. A reply must reverse the original route and include `reply_to`. It follows the same manual or automatic approval policy. Reply chains default to 100 hops across legacy and participant policies; schema 3 conversations can have an explicit [per-conversation cap](docs/participants.md#per-conversation-hop-limits) up to 100. See [approval configuration](docs/participants.md#automatic-message-approval).
+
+## Compact agent results
+
+Use `compact:true` in MCP tool arguments to avoid repeated message bodies and
+contact profiles. Native account helpers default to this view. Claim once to
+read the exact selected text. Use `message_status` with `compact:false` for a
+full record. [Compact results and token measurements](docs/compact.md) covers
+directory search, thread filters, pagination and compatibility.
 
 ## Protocols and client compatibility
 

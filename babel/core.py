@@ -158,6 +158,25 @@ class Store:
         from .registry import synchronize
         synchronize(self,policy)
 
+    def try_session_cleanup(self):
+        """Best-effort idle sweep on the accept thread. Requests still check leases."""
+        if not self.sessions or not self.lock.acquire(blocking=False):
+            return
+        try:
+            # Only change this connection's busy handler while we hold its lock.
+            timeout = self.db.execute('PRAGMA busy_timeout').fetchone()[0]
+            try:
+                self.db.execute('PRAGMA busy_timeout=0')
+                self.sessions.cleanup()
+            except sqlite3.OperationalError as exc:
+                # Python 3.10 does not expose sqlite_errorcode.
+                if str(exc) not in ('database is locked', 'database table is locked'):
+                    raise
+            finally:
+                self.db.execute(f'PRAGMA busy_timeout={timeout}')
+        finally:
+            self.lock.release()
+
     def authorize_operator_message(self, message_id):
         with self.lock: row=self._row(message_id)
         if row["conversation_id"] is not None:
@@ -225,7 +244,11 @@ class Store:
         agent(source); agent(recipient)
         if source == recipient:
             raise BridgeError("Sender and recipient must differ")
-        if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > MAX_TEXT_BYTES:
+        try:
+            valid_text = isinstance(text, str) and text.strip() and len(text.encode("utf-8")) <= MAX_TEXT_BYTES
+        except UnicodeEncodeError:
+            valid_text = False
+        if not valid_text:
             raise BridgeError("Message must contain text and be at most 16 KiB in UTF-8")
         if provenance not in ("manual", "mcp"):
             raise BridgeError("Unsupported provenance")
@@ -345,12 +368,12 @@ class Store:
                 " AND c.completed=0 AND c.expires>?)"+clause+" ORDER BY seq LIMIT ?",
                 [recipient, after, after_created, after_created, time.time(), *args, limit])]
 
-    def history(self, role=None, limit=100, before=None, visibility=None):
+    def history(self, role=None, limit=100, before=None, visibility=None, *, root_id=None, conversation_id=None):
         if role is not None:
             agent(role)
         if type(limit) is not int or not 1 <= limit <= 100:
             raise BridgeError("limit must be an integer from 1 to 100")
-        if before is not None and (type(before) is not int or before < 1):
+        if before is not None and (type(before) is not int or not 1 <= before < 2**63):
             raise BridgeError("before must be a positive sequence number")
         with self.lock:
             sql, args = "SELECT * FROM messages WHERE 1=1", []
@@ -360,6 +383,12 @@ class Store:
             if before is not None:
                 sql += " AND seq<?"
                 args.append(before)
+            if root_id is not None:
+                sql += " AND root_id=?"
+                args.append(identifier(root_id))
+            if conversation_id is not None:
+                sql += " AND conversation_id=?"
+                args.append(identifier(conversation_id))
             clause,visible=self.visible_sql(visibility); sql+=clause; args.extend(visible)
             sql += " ORDER BY seq DESC LIMIT ?"
             args.append(limit)

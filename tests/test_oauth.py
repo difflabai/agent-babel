@@ -108,10 +108,16 @@ class OAuthTests(unittest.TestCase):
         changed=copy.deepcopy(self.cfg)
         changed["oauth"]["principals"]["ada"]["subject"]="new-user"
         self.assertNotEqual(before,self.policy(changed).agents["ada"][0])
-    def test_gateway_resource_metadata_challenge_and_scoped_tools(self):
+    def loopback_gateway(self):
+        """Return a disposable store and a request helper that ignores system proxies."""
         store=Store(":memory:")
+        self.addCleanup(store.close)
         server=Gateway(0,self.policy(),"https://bridge.example.com",store,transport=FakeTransport())
-        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        self.addCleanup(server.server_close)
+        thread=threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
         opener=build_opener(ProxyHandler({}))
         def request(path,body=None,token=None,extra=None):
             headers={"Host":"bridge.example.com","X-Forwarded-Proto":"https",
@@ -123,28 +129,67 @@ class OAuthTests(unittest.TestCase):
             try: response=opener.open(req,timeout=3)
             except HTTPError as exc: response=exc
             with response: return response.status,response.read(),dict(response.headers)
-        try:
-            for path in ("/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp"):
-                status,body,_=request(path)
-                self.assertEqual(status,200)
-                self.assertEqual(json.loads(body)["resource"],self.cfg["oauth"]["resource"])
-                self.assertNotIn("principals",body.decode())
-            status,_,headers=request("/mcp",{})
-            self.assertEqual(status,401)
-            self.assertIn("resource_metadata=",headers["WWW-Authenticate"])
-            self.assertEqual(request("/api/history",{},self.token())[0],404)
-            rpc={"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{
-                "io.modelcontextprotocol/protocolVersion":mcp2.VERSION,
-                "io.modelcontextprotocol/clientCapabilities":{}}}}
-            status,body,_=request("/mcp",rpc,self.token(),
-                                 {"MCP-Protocol-Version":mcp2.VERSION,"Mcp-Method":"tools/list"})
+        return store, request
+
+    def test_gateway_resource_metadata_challenge_and_scoped_tools(self):
+        _, request = self.loopback_gateway()
+        for path in ("/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp"):
+            status,body,_=request(path)
             self.assertEqual(status,200)
-            for tool in json.loads(body)["result"]["tools"]:
-                self.assertEqual(tool["securitySchemes"],[{"type":"oauth2","scopes":["babel"]}])
-            self.assertEqual(request("/.well-known/oauth-protected-resource",
-                                     extra={"X-Forwarded-Proto":"http"})[0],403)
-        finally:
-            server.shutdown();server.server_close();thread.join();store.close()
+            self.assertEqual(json.loads(body)["resource"],self.cfg["oauth"]["resource"])
+            self.assertNotIn("principals",body.decode())
+        status,_,headers=request("/mcp",{})
+        self.assertEqual(status,401)
+        self.assertIn("resource_metadata=",headers["WWW-Authenticate"])
+        self.assertEqual(request("/api/history",{},self.token())[0],404)
+        rpc={"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{
+            "io.modelcontextprotocol/protocolVersion":mcp2.VERSION,
+            "io.modelcontextprotocol/clientCapabilities":{}}}}
+        status,body,_=request("/mcp",rpc,self.token(),
+                             {"MCP-Protocol-Version":mcp2.VERSION,"Mcp-Method":"tools/list"})
+        self.assertEqual(status,200)
+        for tool in json.loads(body)["result"]["tools"]:
+            self.assertEqual(tool["securitySchemes"],[{"type":"oauth2","scopes":["babel"]}])
+        self.assertEqual(request("/.well-known/oauth-protected-resource",
+                                 extra={"X-Forwarded-Proto":"http"})[0],403)
+
+    def test_signed_oauth_handoff_requires_approval_and_records_the_receipt(self):
+        store, request = self.loopback_gateway()
+
+        def call(token, name, **arguments):
+            meta = {mcp2.PREFIX + "protocolVersion": mcp2.VERSION,
+                    mcp2.PREFIX + "clientCapabilities": {}}
+            rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": name, "arguments": arguments, "_meta": meta}}
+            headers = {"MCP-Protocol-Version": mcp2.VERSION,
+                       "Mcp-Method": "tools/call", "Mcp-Name": name}
+            status, body, _ = request("/mcp", rpc, token, headers)
+            self.assertEqual(status, 200)
+            result = json.loads(body)["result"]
+            self.assertFalse(result["isError"], result)
+            return json.loads(result["content"][0]["text"])
+
+        mid = "synthetic-oauth-handoff-01"
+        text = "Synthetic handoff, no external delivery"
+        sender = self.token()
+        draft = call(sender, "stage_message", recipient="grokbot", message_id=mid, text=text)
+        self.assertEqual(draft["message"]["status"], "draft")
+        self.assertEqual(call(GROK, "receive_messages")["messages"], [])
+        store.approve(mid)
+        message, = call(GROK, "receive_messages")["messages"]
+        self.assertEqual(message["id"], mid)
+        lease = {"message_id": mid, "claim_id": "synthetic-oauth-claim-01"}
+        claimed = call(GROK, "claim_message", **lease)
+        self.assertTrue(claimed["claimed"])
+        self.assertEqual(claimed["message"]["source"], "ada")
+        self.assertEqual(claimed["message"]["text"], text)
+        receipt = call(GROK, "acknowledge_message", **lease)["message"]
+        self.assertEqual(receipt["status"], "acknowledged")
+        self.assertEqual(receipt["receipt"], "mcp-recipient")
+        status = call(sender, "message_status", message_id=mid)["message"]
+        self.assertEqual(status["acknowledged"], receipt["acknowledged"])
+        self.assertEqual(call(GROK, "receive_messages")["messages"], [])
+
 
 class TransportMechanismTests(unittest.TestCase):
     def test_pinned_address_and_original_tls_hostname(self):

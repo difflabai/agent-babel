@@ -20,7 +20,7 @@ class ReadOnlySessionPathTests(unittest.TestCase):
         self.root=self.base/'automatic-instances'
         self.ctx={'client':'codex','native_id':'20000000-0000-4000-8000-000000000001',
                   'kind':'bootstrap','event_id':'bootstrap:20000000-0000-4000-8000-000000000001'}
-        self.who=patch.object(helper.pwd,'getpwuid',return_value=SimpleNamespace(pw_name='mikkel'))
+        self.who=patch('pwd.getpwuid',return_value=SimpleNamespace(pw_name='mikkel'))
         self.who.start();self.addCleanup(self.who.stop)
 
     def reader(self):
@@ -81,5 +81,5 @@ class ReadOnlySessionPathTests(unittest.TestCase):
              patch.object(helper.Helper,'call') as network:
             with self.assertRaises(SystemExit) as error:helper.main()
         self.assertEqual(error.exception.code,2);network.assert_not_called()
-        self.assertIn('trusted startup hook must prepare it',stderr.getvalue())
+        self.assertIn('babel-instance setup --client codex',stderr.getvalue())
         self.assertFalse(self.root.exists())
